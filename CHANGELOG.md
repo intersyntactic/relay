@@ -1,3 +1,8 @@
+## 0.9.0
+
+- Requires is_docking_station_api ^0.12.0 (was ^0.11.0) and checked_json ^0.4.2 (was ^0.4.0), whose decoders refuse JSON nested past 512 levels with a `FormatException` where 0.4.0 overflowed the stack. `RelayedEventSource`, `encodeRelayedEvent` and the relayed entry are unchanged; is_relay never used `AddressInExternalSystem`. A minor bump: `ChecksDeliveries.source` exposes `RelayedEventSource`.
+- `at` is still the relay's clock when the delivery arrives, as DESIGN.md's Storage section sets out.
+
 ## 0.8.0
 
 - Requires is_docking_station_api ^0.11.0 (was ^0.10.0), so a module on 0.11, whose `MessageSaid` carries `forTheAgent`, can hold is_relay. `RelayedEventSource`, `encodeRelayedEvent` and the relayed entry are unchanged; 0.11.0 changed only decision and translated-event entries. A minor bump: `ChecksDeliveries.source` exposes `RelayedEventSource`.
