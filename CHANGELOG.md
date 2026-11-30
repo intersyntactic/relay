@@ -1,3 +1,7 @@
+## 0.11.0
+
+- Requires is_docking_station_api ^0.15.0 (was ^0.14.0). 0.15.0 changed decisions only: the sealed `EventAdmittedToMission`, `DockingStationEntryKind`, decision format 2, and `EventAboutEarlierMessage` over `MessageChanged` and `ShownMessageJudged`. is_relay names none of them. `RelayedEventSource`, `encodeRelayedEvent` and the relayed entry are unchanged. A minor bump: `ChecksDeliveries.source` exposes `RelayedEventSource`.
+
 ## 0.10.0
 
 - Requires is_docking_station_api ^0.14.0 (was ^0.12.0), which is on is_conversation_vocabulary ^0.3.0, so a module moving to vocabulary 0.3.0 can hold is_relay. is_relay never reads a `ReplyEndpoint`, so 0.14.0's third case, `RepliesThroughDriverToAddress`, doesn't reach it, and it never used `path_start.dart`, which 0.13.0 removed. `RelayedEventSource`, `encodeRelayedEvent` and the relayed entry are unchanged. A minor bump: `ChecksDeliveries.source` exposes `RelayedEventSource`.
