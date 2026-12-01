@@ -1,3 +1,7 @@
+## 0.12.0
+
+- Requires is_docking_station_api ^0.16.0 (was ^0.15.0), which adds call-settings choices: `PersonChoseCallSettings`, `CallSettingsChosen`, and a new case in `TranslatedEvent`, `EventAboutEarlierMessage`, `EventNotAdmittedToMission` and `DecisionReadForTrajectoryFollowers`. is_relay switches over none of them. 0.16.0 brings in is_model_vocabulary and is_outcome_vocabulary as transitive dependencies. `RelayedEventSource`, `encodeRelayedEvent` and the relayed entry are unchanged. A minor bump: `ChecksDeliveries.source` exposes `RelayedEventSource`.
+
 ## 0.11.0
 
 - Requires is_docking_station_api ^0.15.0 (was ^0.14.0). 0.15.0 changed decisions only: the sealed `EventAdmittedToMission`, `DockingStationEntryKind`, decision format 2, and `EventAboutEarlierMessage` over `MessageChanged` and `ShownMessageJudged`. is_relay names none of them. `RelayedEventSource`, `encodeRelayedEvent` and the relayed entry are unchanged. A minor bump: `ChecksDeliveries.source` exposes `RelayedEventSource`.
