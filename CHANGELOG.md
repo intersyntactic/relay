@@ -1,3 +1,9 @@
+## 0.15.0
+
+- Depends on is_relayed_event_vocabulary ^0.1.0 in place of is_docking_station_api. is_relay took only `RelayedEventSource` and `encodeRelayedEvent` from the api, and both now live in the vocabulary, which changes only when the relayed entry's wire does. So a break in the docking station's decisions no longer needs an is_relay release. The wire is unchanged. A minor bump: `ChecksDeliveries.source` is now the vocabulary's `RelayedEventSource`, so a source needs is_docking_station_api ^0.19.0, which uses the same type, and imports `RelayedEventSource` from the vocabulary.
+- Requires is_logbook_client ^0.7.0 (was ^0.6.0). 0.7.0's breaking changes are on the read side, and is_relay only writes.
+- Six packages is_relay never used are no longer in its graph: is_docking_station_api, is_annotation_shapes, is_conversation_vocabulary, is_model_vocabulary, is_outcome_vocabulary and is_web_address_vocabulary.
+
 ## 0.14.0
 
 - Requires is_logbook_client ^0.6.0 (was ^0.5.0), which no longer re-exports `Kind`, `ObjectId`, `EntryId` or `TrajectoryId`. is_relay's library names none of them, and the client's write path is unchanged. Its tests now import `Kind` from is_logbook_format and `ObjectId` from is_content_id, both dev dependencies. A minor bump, so a program on is_logbook_client 0.6 can hold is_relay.
