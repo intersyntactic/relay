@@ -1,3 +1,7 @@
+## 0.14.0
+
+- Requires is_logbook_client ^0.6.0 (was ^0.5.0), which no longer re-exports `Kind`, `ObjectId`, `EntryId` or `TrajectoryId`. is_relay's library names none of them, and the client's write path is unchanged. Its tests now import `Kind` from is_logbook_format and `ObjectId` from is_content_id, both dev dependencies. A minor bump, so a program on is_logbook_client 0.6 can hold is_relay.
+
 ## 0.13.0
 
 - Requires checked_json ^0.5.0 (was ^0.4.2), is_docking_station_api ^0.18.0 (was ^0.16.0) and is_logbook_client ^0.5.0 (was ^0.4.0), all three on is_shapes ^0.7.0. checked_json 0.5.0 adds `JsonObject.strictly` and new field readers; its decoder and `JsonObject.parse`, the one function is_relay calls, are byte for byte those of 0.4.2. is_docking_station_api 0.17.0 moved to checked_json ^0.5.0, and some of its decoders now refuse with `RefusalHoldingNoSentText`, a `FormatException`, where they threw `JsonFieldException`; is_relay decodes none of them. 0.18.0 names a started mission or trajectory with `startedBy`, which is_relay never does. is_logbook_client 0.5.0 adds read-only `EntryId` getters and re-exports `EntryId`; how it writes is unchanged. `RelayedEventSource`, `encodeRelayedEvent` and the relayed entry are unchanged. A minor bump: `ChecksDeliveries.source` exposes `RelayedEventSource`, and a check builds a `JsonObject`.
