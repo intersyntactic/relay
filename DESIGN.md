@@ -239,8 +239,12 @@ for its source.
 7. **That redelivery is harmless**: the `EventKey` comes from the source's
    own id for what happened, so a resend, a sweep's redelivery or a replay
    of a delivered body is decided once, even if its bytes differ.
-8. **Configuration that fails closed**: with a secret or key missing, the
-   relay starts and refuses everything.
+8. **Configuration that fails closed**: with a secret missing or empty, the
+   relay either refuses to start (exit 78, `EX_CONFIG`) or starts and
+   refuses everything. It never accepts a delivery it can't check. Say
+   which, for each setting. Something a check fetches at run time, such as
+   a key set, is the second kind: until it arrives, the relay refuses at
+   the door.
 
 ## Storage
 
@@ -324,8 +328,7 @@ laptop.
 One shape for every relay: a `bin/` entry that builds the source's check from
 the environment, a Dockerfile, and a workflow publishing a pinned image to
 GHCR for the box to pull. Each relay keeps its own; is_relay ships no
-template. Missing configuration fails closed: the relay starts and refuses
-everything.
+template. Missing configuration fails closed (point 8 above).
 
 ## Not in is_relay
 
