@@ -10,8 +10,8 @@ environment:
 
 dependencies:
   checked_json: ^0.5.0
-  is_docking_station_api: ^0.17.0
-  is_logbook_client: ^0.4.0
+  is_docking_station_api: ^0.18.0
+  is_logbook_client: ^0.5.0
 
 dev_dependencies:
   lints: ^6.1.0
