@@ -49,7 +49,7 @@ final class RelayPath {
 /// The one endpoint a source posts to.
 ///
 /// Every request runs inside [budget], which must be shorter than the
-/// source's own deadline (Slack 3 s, Teams 15 s, GitHub 10 s). Nothing a
+/// source's own deadline for an answer. Nothing a
 /// request starts outlives it: the body read is cut off, the logbook
 /// write's timeout is what remains (and the client destroys its socket
 /// then), and the answer has what remains to go out. A 2xx is sent only
