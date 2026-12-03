@@ -17,7 +17,7 @@ The relay owns **authenticity**: this delivery came from the source. It
 does not own **idempotence**, meaning a delivery is not acted on twice. The
 docking station already does: each module's translator gives every event an
 `EventKey`, "what 'not decided twice' compares … the same for two events
-that record one thing, as a redelivery does" (is_docking_station_api,
+that record one thing, as a redelivery does" (is_relayed_event_vocabulary,
 `translated_event.dart`). A relay restarts and answers 5xx, so it could never
 own idempotence anyway. Its in-memory seen set made things worse: a
 duplicate answered 200 from "seen" while the original's write was still
