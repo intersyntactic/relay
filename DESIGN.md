@@ -111,12 +111,12 @@ abstract interface class ChecksDeliveryHeaders<V extends Object> {
   HeaderCheck<V> checkHeaders(DeliveryHeaders headers, DateTime now);
 }
 
-/// Records each delivery exactly as it arrived (GitHub, Slack).
+/// Records each delivery exactly as it arrived (Slack; GitHub before github_relay 0.17.0).
 abstract interface class ChecksDeliveries<V> implements ChecksDeliveryHeaders<V> {
   BodyVerdict checkBody(V vouched, Uint8List body);
 }
 
-/// Records a projection of each delivery in place of what arrived (Teams).
+/// Records a projection of each delivery in place of what arrived (Teams; GitHub from github_relay 0.17.0).
 abstract interface class ChecksAndProjectsDeliveries<V> implements ChecksDeliveryHeaders<V> {
   ProjectedVerdict checkBody(V vouched, Uint8List body);
 }
@@ -219,14 +219,18 @@ translator contract:
   into NodeApproval/NodeCorrection in agent_loop) and the withdrawal rule
   for `MessageChanged`. That approval path is the accepted risk under
   "Named tradeoffs".
-- GitHub's event kind is **not recorded**. The translator classifies from
-  the signed body alone, and a body that isn't unambiguously one shape it
-  knows is `NothingToAdmit`. `issues` and `issue_comment` both carry
-  `issue`, so "unambiguously" is part of the job. A label in the record
-  would let whatever arrived first choose the meaning, and no proof that the
-  parsers are disjoint would be worth the format change. `NothingToAdmit`
-  carries no `EventKey`, so a delivery that admitted nothing consumes
-  nothing.
+- GitHub's event kind comes from the **signed body alone**, never from the
+  `X-GitHub-Event` header. From github_relay 0.17.0 the GitHub check
+  projects a delivery only after its HMAC passes, and classifies it from
+  the body's `action` and which of `comment`, `issue` and `pull_request` it
+  carries. So a recorded kind (`issue_comment.created`, `issues.opened` or
+  `pull_request.opened`, the only three) is what the signature covered.
+  Every other event, and any body that isn't unambiguously one of those
+  shapes, is recorded as a stub with no kind, which the translator reads as
+  `NothingToAdmit`. `issues` and `issue_comment` both carry `issue`, so
+  "unambiguously" is part of the job. Taking the kind from the header would
+  let whatever arrived first choose the meaning. `NothingToAdmit` carries no
+  `EventKey`, so a delivery that admitted nothing consumes nothing.
 
 ## Storage
 
