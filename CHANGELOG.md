@@ -1,3 +1,7 @@
+## 0.13.0
+
+- Requires checked_json ^0.5.0 (was ^0.4.2) and is_docking_station_api ^0.17.0 (was ^0.16.0). checked_json 0.5.0 adds `JsonObject.strictly` and new field readers; its decoder and `JsonObject.parse`, the one function is_relay calls, are byte for byte those of 0.4.2. is_docking_station_api 0.17.0 moves to checked_json ^0.5.0, and some of its decoders now refuse with `RefusalHoldingNoSentText`, a `FormatException`, where they threw `JsonFieldException`; is_relay decodes none of them. `RelayedEventSource`, `encodeRelayedEvent` and the relayed entry are unchanged. A minor bump: `ChecksDeliveries.source` exposes `RelayedEventSource`, and a check builds a `JsonObject`.
+
 ## 0.12.0
 
 - Requires is_docking_station_api ^0.16.0 (was ^0.15.0), which adds call-settings choices: `PersonChoseCallSettings`, `CallSettingsChosen`, and a new case in `TranslatedEvent`, `EventAboutEarlierMessage`, `EventNotAdmittedToMission` and `DecisionReadForTrajectoryFollowers`. is_relay switches over none of them. 0.16.0 brings in is_model_vocabulary and is_outcome_vocabulary as transitive dependencies. `RelayedEventSource`, `encodeRelayedEvent` and the relayed entry are unchanged. A minor bump: `ChecksDeliveries.source` exposes `RelayedEventSource`.
