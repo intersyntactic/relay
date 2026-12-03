@@ -225,8 +225,11 @@ for its source.
    for the write and the answer to leave.
 3. **The body cap and the write-rate bound**, sized to the source's honest
    traffic, since the proxy bounds neither (see "Named tradeoffs").
-4. **What happens to a delivery that gets a 5xx.** If the source retries,
-   say how often and for how long. If it doesn't, the source's module runs a
+4. **What happens to a delivery that gets a non-2xx.** Say which answers
+   the source retries (some retry a 5xx only, some retry any non-2xx,
+   refusals included), how often and for how long, and whether repeated
+   failures have a cost at the source, such as disabling delivery. If it
+   doesn't retry, the source's module runs a
    **sweep** that asks the source to deliver again. The sweep holds whatever
    credential that takes, so it runs in its own process, never in the relay.
    Its redeliveries arrive through the same front door and the same check.
