@@ -45,7 +45,7 @@ await RelayServer(
 - **Checks it.** The check sees a view it can't write to, so for a raw
   source the bytes recorded are the bytes checked.
 - **Takes room** from the source's write-rate bound.
-- **Writes the delivery** as `<source>-event` via is_docking_station_api's
+- **Writes the delivery** as `<source>-event` via is_relayed_event_vocabulary's
   `encodeRelayedEvent`, with the budget that remains as the write's timeout.
 - **Answers 2xx** only on `Written` or `AlreadyRecorded`. Every other answer
   is a refusal, so the source can send the delivery again.
