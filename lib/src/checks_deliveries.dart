@@ -34,9 +34,9 @@ abstract interface class ChecksDeliveries<V extends Object>
 }
 
 /// A source's check of its deliveries, for a source whose deliveries must
-/// not be recorded as they arrived (a Teams activity can carry a person's
-/// token in fields no list could name), so only a projection of each one
-/// is: the fields its translator reads, built fresh.
+/// not be recorded as they arrived (one can carry a credential in fields no
+/// list could name), so only a projection of each one is: the fields its
+/// translator reads, built fresh.
 ///
 /// Its verdict has no way to record the raw body, so a source that projects
 /// can't fall back to recording what arrived.
@@ -91,7 +91,7 @@ sealed class BodyVerdict {}
 sealed class ProjectedVerdict {}
 
 /// Authentic: record it, then answer 2xx with [response] as the body when
-/// there is one (Slack's url_verification challenge). [response] goes out
+/// there is one (such as a source's handshake challenge). [response] goes out
 /// only once the delivery is recorded.
 final class Record implements BodyVerdict {
   const Record({this.response});
@@ -99,7 +99,7 @@ final class Record implements BodyVerdict {
 }
 
 /// Authentic: record [projection] in place of the body, then answer 2xx
-/// with [response] as the body when there is one (a Teams invoke response).
+/// with [response] as the body when there is one.
 /// [response] goes out only once the projection is recorded.
 ///
 /// The relay encodes [projection] as JSON, and those bytes are what the
