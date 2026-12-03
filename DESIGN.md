@@ -94,10 +94,11 @@ A 5xx asks the source to try again, and not every source does:
   **redelivery sweep** (owner: the GitHub relay's module). Every few minutes
   it lists the hook's recent deliveries through GitHub's REST API
   (`GET /repos/{o}/{r}/hooks/{id}/deliveries`) and redelivers each failed one
-  (`POST …/deliveries/{id}/attempts`). A redelivery is the same signed
-  bytes, so it lands through the same front door and the same check. Its
-  `EventKey`, the sha256 of the bytes, makes a sweep that redelivers twice
-  harmless. The sweep holds a GitHub token, so it runs in its own process
+  (`POST …/deliveries/{id}/attempts`). A redelivery is signed with the
+  hook's secret, so it lands through the same front door and the same
+  check. Its `EventKey` comes from GitHub's id for what happened (the
+  comment, issue or pull request), so a redelivery is decided once even if
+  its bytes differ, and a sweep that redelivers twice is harmless. The sweep holds a GitHub token, so it runs in its own process
   and the relay itself never does.
 
 is_relay owns every step and the order. The source supplies only the check.
@@ -294,8 +295,9 @@ set them.
   make exact replays free, but they stay an optimisation (see "Storage").
 - **GitHub has no signed time** (owner: is_relay). A body captured and never
   delivered to us is accepted once, whenever it is replayed. A body captured
-  after it was delivered is a no-op, because its `EventKey` is the sha256 of
-  its bytes. Slack's five-minute window makes the same capture harmless; for
+  after it was delivered is a no-op, because its `EventKey` comes from
+  GitHub's id for what happened, which the docking station has already
+  decided. Slack's five-minute window makes the same capture harmless; for
   GitHub, the proxy's no-body logging rule is the whole defence.
 
 ## The HTTP front
