@@ -2,7 +2,7 @@ name: is_relay
 description: >-
   What every Intersyntactic relay shares: take a delivery from an outside
   source, check it, record it in the logbook, and only then answer.
-version: 0.14.1
+version: 0.14.2
 repository: https://github.com/intersyntactic/relay
 
 environment:
@@ -11,7 +11,7 @@ environment:
 dependencies:
   checked_json: ^0.5.0
   is_docking_station_api: ^0.18.0
-  is_logbook_client: ^0.8.0
+  is_logbook_client: ^0.9.0
 
 dev_dependencies:
   is_content_id: ^0.2.0
