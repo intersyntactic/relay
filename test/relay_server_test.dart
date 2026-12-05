@@ -376,8 +376,11 @@ void main() {
       expect(await rawStatus(path: '/else'), 404);
     });
 
-    test('another method is 405', () async {
-      expect(await rawStatus(method: 'PUT'), 405);
+    test('another method is 405, naming the one allowed', () async {
+      expect(
+        await rawResponse(method: 'PUT'),
+        startsWith('HTTP/1.1 405 Method Not Allowed\r\nallow: POST\r\n'),
+      );
     });
 
     test('a declared length over the cap is 413', () async {
@@ -503,7 +506,9 @@ void main() {
       await start(refusalHeaders: chosen);
       expect(
         await rawResponse(method: 'PUT'),
-        startsWith('HTTP/1.1 405 Method Not Allowed\r\nx-no-retry: 1\r\n'),
+        startsWith(
+          'HTTP/1.1 405 Method Not Allowed\r\nallow: POST\r\nx-no-retry: 1\r\n',
+        ),
       );
     });
 
@@ -549,7 +554,20 @@ void main() {
       expect(ResponseHeader.parse('x:y', '1'), isNull);
       expect(ResponseHeader.parse('', '1'), isNull);
       expect(ResponseHeader.parse('Content-Length', '1'), isNull);
-      expect(ResponseHeader.parse('connection', 'keep-alive'), isNull);
+      for (final name in [
+        'allow',
+        'connection',
+        'content-encoding',
+        'content-type',
+        'keep-alive',
+        'proxy-connection',
+        'te',
+        'trailer',
+        'transfer-encoding',
+        'Upgrade',
+      ]) {
+        expect(ResponseHeader.parse(name, 'x'), isNull, reason: name);
+      }
     });
 
     test('a header value cannot break its line', () {

@@ -65,7 +65,8 @@ final class RelayPath {
 /// `RefusalStatus.ofCode(status)?.worthAnotherTry` to decide whether to send
 /// the same bytes again. A source whose sender retries every non-2xx can
 /// pass `refusalHeaders` to add headers, such as one telling it not to
-/// retry, to the final refusals it chooses.
+/// retry, to every refusal with a final status it chooses: the relay's own
+/// (404, 405, 413 at the door) as well as its check's.
 final class RelayServer<V extends Object> {
   /// A relay that records each authentic delivery exactly as it arrived.
   RelayServer({
@@ -212,9 +213,10 @@ final class RelayServer<V extends Object> {
   /// its budget, so this bounds all unfinished work.
   final int maxInFlight;
 
-  /// The headers the source adds to each final refusal it chose, such as
-  /// one telling the sender not to retry. Never on a 2xx, and never on a
-  /// refusal worth another try.
+  /// The headers the source adds to every refusal with a status it chose,
+  /// such as one telling the sender not to retry, whether the relay or the
+  /// source's check refused. Never on a 2xx, and never on a refusal worth
+  /// another try.
   final Map<RefusalStatus, List<ResponseHeader>> _refusalHeaders;
 
   /// One line per request: the status and why, never the content.
@@ -313,10 +315,12 @@ final class RelayServer<V extends Object> {
           'body slow',
           left,
         );
+      // Worth another try: the bytes never all arrived, so the same delivery
+      // sent again may be recorded.
       case _Broken():
         return _refuseUnread(
           req,
-          RefusalStatus.badRequest,
+          RefusalStatus.requestTimeout,
           'body broken',
           left,
         );
@@ -509,6 +513,7 @@ final class RelayServer<V extends Object> {
     try {
       socket.write(
         'HTTP/1.1 ${status.code} ${status.phrase}\r\n'
+        '${status == RefusalStatus.methodNotAllowed ? 'allow: POST\r\n' : ''}'
         '${(_refusalHeaders[status] ?? const []).map((h) => '$h\r\n').join()}'
         'content-length: 0\r\nconnection: close\r\n\r\n',
       );
