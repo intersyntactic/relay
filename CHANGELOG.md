@@ -1,3 +1,7 @@
+## 0.15.1
+
+- Requires is_logbook_client ^0.8.0 (was ^0.7.0), so a relay is on the client that reads is_logbook 0.7.2's `nochain` answer before any service runs 0.7.2. The client's only change is on the read side: `LogbookReader.tip` returns `ObjectId?`, null for an entry in no chain. is_relay only writes, and its library names no client type, so a patch: a program on is_relay ^0.15.0 takes it with `dart pub upgrade`.
+
 ## 0.15.0
 
 - Depends on is_relayed_event_vocabulary ^0.1.0 in place of is_docking_station_api. is_relay took only `RelayedEventSource` and `encodeRelayedEvent` from the api, and both now live in the vocabulary, which changes only when the relayed entry's wire does. So a break in the docking station's decisions no longer needs an is_relay release. The wire is unchanged. A minor bump: `ChecksDeliveries.source` is now the vocabulary's `RelayedEventSource`, so a source needs is_docking_station_api ^0.19.0, which uses the same type, and imports `RelayedEventSource` from the vocabulary.
