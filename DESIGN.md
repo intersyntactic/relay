@@ -355,6 +355,34 @@ template. Missing configuration fails closed (point 8 above).
 - The sender table that lets each relay's user write its `<source>-event`
   kind. That belongs to the logbook.
 
+## Versions
+
+A release is a patch or a minor by what a dependent has to change, not by
+what changed inside is_relay.
+
+- **Patch**: nothing a dependent compiles against changed. A dependency
+  moving to a breaking version is a patch when none of that dependency's
+  types appear in is_relay's library: a program on `^0.N.0` takes it with
+  `dart pub upgrade` and releases nothing itself. Today that holds for
+  is_logbook_client, which is_relay only writes through.
+- **Minor**: anything a dependent compiles against changed. That includes a
+  dependency whose types are in is_relay's API, moving to a breaking
+  version: checked_json (a check builds a `JsonObject`) and
+  is_relayed_event_vocabulary (`ChecksDeliveries.source` is a
+  `RelayedEventSource`). It also includes adding a `RefusalStatus` case,
+  because a source that switches over every case (github_relay's sweep)
+  stops compiling. Tell github-relay's session before a release that adds
+  one.
+
+Releasing a minor where a patch would do forces every dependent to release
+too: 0.14.0 (is_logbook_client ^0.6.0) should have been 0.13.1, and
+github_relay, slack_relay and teams_module each re-released for it.
+
+To release: bump `version` in pubspec.yaml, add the CHANGELOG entry saying
+which kind it is and why, merge, then tag `is_relay-v<version>` (annotated)
+on the merge commit and publish. A fix for an older minor goes on its
+`release/0.N.x` branch, made from that minor's tag.
+
 ## Review
 
 `/cage-match` on every PR.
