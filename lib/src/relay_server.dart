@@ -330,11 +330,11 @@ final class RelayServer<V extends Object> {
         );
       // Worth another try: the bytes never all arrived, so the same delivery
       // sent again may be recorded.
-      case _Broken():
+      case _Broken(:final error):
         return _refuseUnread(
           req,
           RefusalStatus.requestTimeout,
-          'body broken',
+          'body broken ${error.runtimeType}',
           left,
         );
       case _Read(bytes: final b):
@@ -453,7 +453,7 @@ final class RelayServer<V extends Object> {
         if (!done.isCompleted) done.complete(_Read(builder.takeBytes()));
       },
       onError: (Object e) {
-        if (!done.isCompleted) done.complete(const _Broken());
+        if (!done.isCompleted) done.complete(_Broken(e));
       },
     );
     final body = await done.future;
@@ -571,7 +571,10 @@ final class _TooSlow extends _Body {
 
 /// The body stream failed: the sender went away mid-body.
 final class _Broken extends _Body {
-  const _Broken();
+  const _Broken(this.error);
+
+  /// What the stream failed with; only its type is logged.
+  final Object error;
 }
 
 /// What a body check decided, whichever kind of check it was.
