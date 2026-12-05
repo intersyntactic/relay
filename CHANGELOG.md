@@ -1,3 +1,7 @@
+## 0.14.1
+
+- Requires is_logbook_client ^0.8.0 (was ^0.6.0), so a program on is_relay ^0.14.0 can take client 0.8.0 with `dart pub upgrade`, without moving to 0.15. The client's changes from 0.6.0 to 0.8.0 are on the read side, and is_relay only writes; its write path is unchanged and its library names no client type. The dev dependency on is_logbook_format moves to ^0.2.0, as in 0.15.0.
+
 ## 0.14.0
 
 - Requires is_logbook_client ^0.6.0 (was ^0.5.0), which no longer re-exports `Kind`, `ObjectId`, `EntryId` or `TrajectoryId`. is_relay's library names none of them, and the client's write path is unchanged. Its tests now import `Kind` from is_logbook_format and `ObjectId` from is_content_id, both dev dependencies. A minor bump, so a program on is_logbook_client 0.6 can hold is_relay.
