@@ -1,3 +1,7 @@
+## 0.16.0
+
+- `RelayServer` and `RelayServer.projecting` take an optional `refusalHeaders`: headers added to refusals of the final statuses a source chooses, at the door, on the headers and on the body alike. For a sender that retries every non-2xx, such as Slack, which honours `x-slack-no-retry: 1`. Keys are `FinalRefusalStatus`, which holds only statuses whose `worthAnotherTry` is false, so a no-retry header can't be put on a 408, 429 or 5xx. Values are `ResponseHeader`s, built with `ResponseHeader.parse`, which refuses a name that isn't a token or is one the relay writes itself, and a value that could break its line. No `RefusalStatus` case is added, so a switch over every case still compiles. A minor bump for the new API.
+
 ## 0.15.1
 
 - Requires is_logbook_client ^0.8.0 (was ^0.7.0), so a relay is on the client that reads is_logbook 0.7.2's `nochain` answer before any service runs 0.7.2. The client's only change is on the read side: `LogbookReader.tip` returns `ObjectId?`, null for an entry in no chain. is_relay only writes, and its library names no client type, so a patch: a program on is_relay ^0.15.0 takes it with `dart pub upgrade`.
