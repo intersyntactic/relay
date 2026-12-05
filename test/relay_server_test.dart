@@ -34,6 +34,10 @@ final class _TestCheck implements ChecksDeliveries<String> {
     seenBodies.add(body);
     return switch (utf8.decode(body)) {
       'refuse' => const Refuse(RefusalStatus.forbidden, 'refused body'),
+      'refuse 405' => const Refuse(
+        RefusalStatus.methodNotAllowed,
+        'refused body',
+      ),
       'bad response' => Record(response: JsonObject.of({'at': DateTime(2026)})),
       _ => Record(response: JsonObject.of({'ok': vouched})),
     };
@@ -188,6 +192,7 @@ void main() {
     int maxBodyBytes = 1024,
     int maxInFlight = 8,
     bool projecting = false,
+    Map<FinalRefusalStatus, List<ResponseHeader>> refusalHeaders = const {},
   }) async {
     started = true;
     check = _TestCheck();
@@ -208,6 +213,7 @@ void main() {
                   rate: rate,
                   maxBodyBytes: maxBodyBytes,
                   maxInFlight: maxInFlight,
+                  refusalHeaders: refusalHeaders,
                   log: logged.add,
                 )
               : RelayServer(
@@ -218,6 +224,7 @@ void main() {
                   rate: rate,
                   maxBodyBytes: maxBodyBytes,
                   maxInFlight: maxInFlight,
+                  refusalHeaders: refusalHeaders,
                   log: logged.add,
                 ))
           .serve(server),
@@ -244,10 +251,10 @@ void main() {
     }
   }
 
-  /// The status a refusal sent unread carries, read off a raw socket: the
-  /// relay drops the connection after it, which an HttpClient still writing
-  /// can report as a broken pipe instead of a status.
-  Future<int> rawStatus({
+  /// The whole response to a request written to a raw socket: a refusal
+  /// sent unread drops the connection after it, which an HttpClient still
+  /// writing can report as a broken pipe instead of a status.
+  Future<String> rawResponse({
     String method = 'POST',
     String path = '/in',
     String key = 'good',
@@ -277,8 +284,25 @@ void main() {
     );
     await done.future;
     socket.destroy();
-    return int.parse(utf8.decode(received.takeBytes()).split(' ')[1]);
+    return utf8.decode(received.takeBytes());
   }
+
+  /// The status of [rawResponse].
+  Future<int> rawStatus({
+    String method = 'POST',
+    String path = '/in',
+    String key = 'good',
+    String body = 'x',
+    int? declaredLength,
+  }) async => int.parse(
+    (await rawResponse(
+      method: method,
+      path: path,
+      key: key,
+      body: body,
+      declaredLength: declaredLength,
+    )).split(' ')[1],
+  );
 
   group('records, then answers', () {
     setUp(start);
@@ -356,8 +380,11 @@ void main() {
       expect(await rawStatus(path: '/else'), 404);
     });
 
-    test('another method is 405', () async {
-      expect(await rawStatus(method: 'PUT'), 405);
+    test('another method is 405, naming the one allowed', () async {
+      expect(
+        await rawResponse(method: 'PUT'),
+        startsWith('HTTP/1.1 405 Method Not Allowed\r\nallow: POST\r\n'),
+      );
     });
 
     test('a declared length over the cap is 413', () async {
@@ -469,6 +496,109 @@ void main() {
       '/run/logbook/write.sock',
     );
     expect(LogbookSocket.parse('write.sock'), isNull);
+  });
+
+  group('refusal headers', () {
+    final noRetry = ResponseHeader.parse('X-No-Retry', '1')!;
+    final chosen = {
+      FinalRefusalStatus.forbidden: [noRetry],
+      FinalRefusalStatus.methodNotAllowed: [noRetry],
+      FinalRefusalStatus.unauthorized: [noRetry],
+    };
+
+    test('a door refusal of a chosen status carries them', () async {
+      await start(refusalHeaders: chosen);
+      expect(
+        await rawResponse(method: 'PUT'),
+        startsWith(
+          'HTTP/1.1 405 Method Not Allowed\r\nallow: POST\r\nx-no-retry: 1\r\n',
+        ),
+      );
+    });
+
+    test('a header refusal of a chosen status carries them', () async {
+      await start(refusalHeaders: chosen);
+      expect(await rawResponse(key: 'bad'), contains('\r\nx-no-retry: 1\r\n'));
+    });
+
+    for (final projecting in [false, true]) {
+      test('a body refusal of a chosen status carries them '
+          '(projecting: $projecting)', () async {
+        await start(refusalHeaders: chosen, projecting: projecting);
+        final response = await rawResponse(body: 'refuse');
+        expect(response, startsWith('HTTP/1.1 403'));
+        expect(response, contains('\r\nx-no-retry: 1\r\n'));
+      });
+    }
+
+    test('a 405 from the check also names the method allowed', () async {
+      await start(refusalHeaders: chosen);
+      final response = await rawResponse(body: 'refuse 405');
+      expect(response, startsWith('HTTP/1.1 405'));
+      expect(response, contains('\r\nallow: POST\r\n'));
+      expect(response, contains('\r\nx-no-retry: 1\r\n'));
+    });
+
+    test('a status not chosen carries none', () async {
+      await start(refusalHeaders: chosen);
+      final response = await rawResponse(path: '/else');
+      expect(response, startsWith('HTTP/1.1 404'));
+      expect(response, isNot(contains('x-no-retry')));
+    });
+
+    test('a 200 carries none', () async {
+      await start(refusalHeaders: chosen);
+      final response = await rawResponse(body: 'hello');
+      expect(response, startsWith('HTTP/1.1 200'));
+      expect(response, isNot(contains('x-no-retry')));
+    });
+
+    test('a name given twice for one status is refused at construction', () {
+      expect(
+        () => RelayServer(
+          check: _TestCheck(),
+          logbook: LogbookSocket.parse('/x')!,
+          path: RelayPath.parse('/in')!,
+          budget: const Duration(seconds: 1),
+          rate: WriteRateBound(perMinute: 1, burst: 1),
+          refusalHeaders: {
+            FinalRefusalStatus.forbidden: [noRetry, noRetry],
+          },
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test('a header name is a lowercased token the relay does not write', () {
+      expect(noRetry.name, 'x-no-retry');
+      expect(ResponseHeader.parse('bad name', '1'), isNull);
+      expect(ResponseHeader.parse('x:y', '1'), isNull);
+      expect(ResponseHeader.parse('', '1'), isNull);
+      expect(ResponseHeader.parse('Content-Length', '1'), isNull);
+      for (final name in [
+        'allow',
+        'connection',
+        'content-encoding',
+        'content-type',
+        'keep-alive',
+        'proxy-connection',
+        'te',
+        'trailer',
+        'transfer-encoding',
+        'Upgrade',
+      ]) {
+        expect(ResponseHeader.parse(name, 'x'), isNull, reason: name);
+      }
+    });
+
+    test('a header value cannot break its line', () {
+      expect(ResponseHeader.parse('x-a', '1\r\nset-cookie: a'), isNull);
+      expect(ResponseHeader.parse('x-a', '1\n'), isNull);
+      expect(ResponseHeader.parse('x-a', ''), isNull);
+      expect(ResponseHeader.parse('x-a', ' 1'), isNull);
+      expect(ResponseHeader.parse('x-a', 'é'), isNull);
+      expect(ResponseHeader.parse('x-a', 'a b')?.value, 'a b');
+    });
   });
 
   group('the budget', () {

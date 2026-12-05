@@ -317,6 +317,17 @@ the cap on requests in flight (each held until its budget ends), the
 per-source write-rate bound, and a log. It logs one line per request: the
 status and the reason, never the content.
 
+A source can also pass headers to add to refusals, keyed by
+`FinalRefusalStatus`: only statuses whose `worthAnotherTry` is false, so a
+header telling a sender not to retry can never reach a 408, 429 or 5xx,
+where the retry is what recovers the delivery. The source chooses which
+final statuses, because whether a retry helps depends on the sender: Slack
+retries only authentic deliveries, so its 401 means our secret or clock is
+wrong, and the retries after the fix are what bring the events back. Slack
+therefore sends `x-slack-no-retry: 1` on 403 and 413 only. A header's name
+is a lowercase token the relay doesn't write itself, and its value can't
+break its line (`ResponseHeader.parse`). Headers are never added to a 2xx.
+
 The relay writes through its own `LogbookWriter`, not an injected function.
 That writer's timeout is the budget remaining, and it destroys its socket
 when the timeout runs out, so no write outlives its request. An injected

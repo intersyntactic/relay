@@ -13,6 +13,7 @@ import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
 import 'package:is_logbook_client/is_logbook_client.dart';
 
 import 'checks_deliveries.dart';
+import 'refusal_headers.dart';
 import 'write_rate_bound.dart';
 
 /// Where a logbook service's write socket is: an absolute filesystem path.
@@ -62,7 +63,10 @@ final class RelayPath {
 /// It answers 200 once a delivery is recorded and a [RefusalStatus]
 /// otherwise, never another status: a sender reads
 /// `RefusalStatus.ofCode(status)?.worthAnotherTry` to decide whether to send
-/// the same bytes again.
+/// the same bytes again. A source whose sender retries every non-2xx can
+/// pass `refusalHeaders` to add headers, such as one telling it not to
+/// retry, to every refusal with a final status it chooses: the relay's own
+/// (404, 405, 413 at the door) as well as its check's.
 final class RelayServer<V extends Object> {
   /// A relay that records each authentic delivery exactly as it arrived.
   RelayServer({
@@ -73,6 +77,7 @@ final class RelayServer<V extends Object> {
     required WriteRateBound rate,
     int maxBodyBytes = defaultMaxBodyBytes,
     int maxInFlight = defaultMaxInFlight,
+    Map<FinalRefusalStatus, List<ResponseHeader>> refusalHeaders = const {},
     DateTime Function() now = DateTime.now,
     void Function(String line) log = _stderr,
   }) : this._(
@@ -88,6 +93,7 @@ final class RelayServer<V extends Object> {
          rate: rate,
          maxBodyBytes: maxBodyBytes,
          maxInFlight: maxInFlight,
+         refusalHeaders: refusalHeaders,
          now: now,
          log: log,
        );
@@ -103,6 +109,7 @@ final class RelayServer<V extends Object> {
     required WriteRateBound rate,
     int maxBodyBytes = defaultMaxBodyBytes,
     int maxInFlight = defaultMaxInFlight,
+    Map<FinalRefusalStatus, List<ResponseHeader>> refusalHeaders = const {},
     DateTime Function() now = DateTime.now,
     void Function(String line) log = _stderr,
   }) : this._(
@@ -119,6 +126,7 @@ final class RelayServer<V extends Object> {
          rate: rate,
          maxBodyBytes: maxBodyBytes,
          maxInFlight: maxInFlight,
+         refusalHeaders: refusalHeaders,
          now: now,
          log: log,
        );
@@ -132,9 +140,26 @@ final class RelayServer<V extends Object> {
     required this.rate,
     required this.maxBodyBytes,
     required this.maxInFlight,
+    required Map<FinalRefusalStatus, List<ResponseHeader>> refusalHeaders,
     required this._now,
     required this.log,
-  });
+  }) : _refusalHeaders = _distinctNames(refusalHeaders);
+
+  /// [chosen] by status. A name given twice for one status is a bug in the
+  /// source's bin: the raw path would send two lines and dart:io would fold
+  /// them into one, so the two refusal paths would disagree.
+  static Map<RefusalStatus, List<ResponseHeader>> _distinctNames(
+    Map<FinalRefusalStatus, List<ResponseHeader>> chosen,
+  ) => {
+    for (final MapEntry(:key, :value) in chosen.entries)
+      key.status: value.map((h) => h.name).toSet().length == value.length
+          ? List.unmodifiable(value)
+          : throw ArgumentError.value(
+              value,
+              'refusalHeaders',
+              'names a header twice for ${key.name}',
+            ),
+  };
 
   /// The body cap both constructors default to.
   static const defaultMaxBodyBytes = 1024 * 1024;
@@ -200,6 +225,12 @@ final class RelayServer<V extends Object> {
   /// The most requests handled at once. Nothing a request starts outlives
   /// its budget, so this bounds all unfinished work.
   final int maxInFlight;
+
+  /// The headers the source adds to every refusal with a status it chose,
+  /// such as one telling the sender not to retry, whether the relay or the
+  /// source's check refused. Never on a 2xx, and never on a refusal worth
+  /// another try.
+  final Map<RefusalStatus, List<ResponseHeader>> _refusalHeaders;
 
   /// One line per request: the status and why, never the content.
   final void Function(String line) log;
@@ -297,11 +328,13 @@ final class RelayServer<V extends Object> {
           'body slow',
           left,
         );
-      case _Broken():
+      // Worth another try: the bytes never all arrived, so the same delivery
+      // sent again may be recorded.
+      case _Broken(:final error):
         return _refuseUnread(
           req,
-          RefusalStatus.badRequest,
-          'body broken',
+          RefusalStatus.requestTimeout,
+          'body broken ${error.runtimeType}',
           left,
         );
       case _Read(bytes: final b):
@@ -344,7 +377,7 @@ final class RelayServer<V extends Object> {
     final (outcome, why) = await _write(recording.bytes, clock);
     switch (outcome) {
       case _Outcome.recorded:
-        return _send(req, 200, why, left, recording.response);
+        return _send(req, 200, why, left, response: recording.response);
       case _Outcome.absent:
         // Certainly not in the logbook: give the room back, or an outage
         // would leave the bound spent on the retries.
@@ -420,7 +453,7 @@ final class RelayServer<V extends Object> {
         if (!done.isCompleted) done.complete(_Read(builder.takeBytes()));
       },
       onError: (Object e) {
-        if (!done.isCompleted) done.complete(const _Broken());
+        if (!done.isCompleted) done.complete(_Broken(e));
       },
     );
     final body = await done.future;
@@ -441,7 +474,15 @@ final class RelayServer<V extends Object> {
     RefusalStatus status,
     String reason,
     Duration Function() left,
-  ) => _send(req, status.code, reason, left);
+  ) => _send(req, status.code, reason, left, added: _headersOf(status));
+
+  /// Every header a refusal of [status] carries beyond framing, on either
+  /// path: `allow` on a 405, as HTTP requires, then the source's own.
+  List<(String, String)> _headersOf(RefusalStatus status) => [
+    if (status == RefusalStatus.methodNotAllowed) ('allow', 'POST'),
+    for (final h in _refusalHeaders[status] ?? const <ResponseHeader>[])
+      (h.name, h.value),
+  ];
 
   /// [_refuse] and the recorded answer's shared body. Only those two call
   /// it, so every status a relay answers is 200 or a [RefusalStatus].
@@ -449,13 +490,17 @@ final class RelayServer<V extends Object> {
     HttpRequest req,
     int status,
     String reason,
-    Duration Function() left, [
+    Duration Function() left, {
     Uint8List? response,
-  ]) async {
+    List<(String, String)> added = const [],
+  }) async {
     _log(status, reason);
     req.response
       ..deadline = left()
       ..statusCode = status;
+    for (final (name, value) in added) {
+      req.response.headers.add(name, value);
+    }
     if (response != null) {
       req.response.headers.contentType = ContentType.json;
       req.response.add(response);
@@ -483,6 +528,7 @@ final class RelayServer<V extends Object> {
     try {
       socket.write(
         'HTTP/1.1 ${status.code} ${status.phrase}\r\n'
+        '${_headersOf(status).map((h) => '${h.$1}: ${h.$2}\r\n').join()}'
         'content-length: 0\r\nconnection: close\r\n\r\n',
       );
       await socket.flush().timeout(left());
@@ -525,7 +571,10 @@ final class _TooSlow extends _Body {
 
 /// The body stream failed: the sender went away mid-body.
 final class _Broken extends _Body {
-  const _Broken();
+  const _Broken(this.error);
+
+  /// What the stream failed with; only its type is logged.
+  final Object error;
 }
 
 /// What a body check decided, whichever kind of check it was.
