@@ -2,7 +2,9 @@
 
 - `RelayServer` and `RelayServer.projecting` take an optional `refusalHeaders`: headers added to refusals of the final statuses a source chooses, at the door, on the headers and on the body alike. For a sender that retries every non-2xx, such as Slack, which honours `x-slack-no-retry: 1`. Keys are `FinalRefusalStatus`, which holds only statuses whose `worthAnotherTry` is false, so a no-retry header can't be put on a 408, 429 or 5xx. Values are `ResponseHeader`s, built with `ResponseHeader.parse`, which refuses a name that isn't a token or is one the relay writes itself, and a value that could break its line. No `RefusalStatus` case is added, so a switch over every case still compiles. A minor bump for the new API.
 - A body whose stream breaks mid-read is now refused 408, worth another try, where it was 400. The bytes never all arrived, so sending them again may be recorded, and a no-retry header on 400 must not reach it.
-- A 405 now carries `allow: POST`, as HTTP requires.
+- Every 405 now carries `allow: POST`, as HTTP requires, whether the relay or a check refused.
+- `RefusalStatus.worthAnotherTry` is now derived from `FinalRefusalStatus`: true for every status not in it. Its values are unchanged, and there is one list of final statuses instead of two kept in step.
+- A `refusalHeaders` list that names one header twice for a status throws `ArgumentError` at construction.
 
 ## 0.15.1
 

@@ -7,6 +7,8 @@ import 'package:checked_json/checked_json.dart';
 import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
     show RelayedEventSource;
 
+import 'refusal_headers.dart';
+
 /// The half of a source's check both kinds share: what the headers alone
 /// decide, so a sender with no valid credentials is refused before a byte
 /// of its body is read.
@@ -124,18 +126,18 @@ final class Refuse implements BodyVerdict, ProjectedVerdict {
 /// The relay server answers nothing else, so a sender's retry logic can read
 /// [worthAnotherTry] instead of guessing from the number.
 enum RefusalStatus {
-  badRequest(400, 'Bad Request', worthAnotherTry: false),
-  unauthorized(401, 'Unauthorized', worthAnotherTry: false),
-  forbidden(403, 'Forbidden', worthAnotherTry: false),
-  notFound(404, 'Not Found', worthAnotherTry: false),
-  methodNotAllowed(405, 'Method Not Allowed', worthAnotherTry: false),
-  requestTimeout(408, 'Request Timeout', worthAnotherTry: true),
-  payloadTooLarge(413, 'Payload Too Large', worthAnotherTry: false),
-  tooManyRequests(429, 'Too Many Requests', worthAnotherTry: true),
-  internalServerError(500, 'Internal Server Error', worthAnotherTry: true),
-  serviceUnavailable(503, 'Service Unavailable', worthAnotherTry: true);
+  badRequest(400, 'Bad Request'),
+  unauthorized(401, 'Unauthorized'),
+  forbidden(403, 'Forbidden'),
+  notFound(404, 'Not Found'),
+  methodNotAllowed(405, 'Method Not Allowed'),
+  requestTimeout(408, 'Request Timeout'),
+  payloadTooLarge(413, 'Payload Too Large'),
+  tooManyRequests(429, 'Too Many Requests'),
+  internalServerError(500, 'Internal Server Error'),
+  serviceUnavailable(503, 'Service Unavailable');
 
-  const RefusalStatus(this.code, this.phrase, {required this.worthAnotherTry});
+  const RefusalStatus(this.code, this.phrase);
 
   /// The HTTP status code.
   final int code;
@@ -144,9 +146,11 @@ enum RefusalStatus {
   final String phrase;
 
   /// Whether sending the same bytes again may be recorded: the refusal came
-  /// from the relay's state (busy, rate bound, a slow body, the logbook, a
-  /// check that threw), not from what the delivery is.
-  final bool worthAnotherTry;
+  /// from the relay's state (busy, rate bound, a slow or broken body, the
+  /// logbook, a check that threw), not from what the delivery is. Every
+  /// status that isn't a [FinalRefusalStatus], so the two can't disagree.
+  bool get worthAnotherTry =>
+      FinalRefusalStatus.values.every((f) => f.status != this);
 
   /// The refusal whose [code] is [code], or null for a status no relay
   /// refuses with.

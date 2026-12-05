@@ -34,6 +34,10 @@ final class _TestCheck implements ChecksDeliveries<String> {
     seenBodies.add(body);
     return switch (utf8.decode(body)) {
       'refuse' => const Refuse(RefusalStatus.forbidden, 'refused body'),
+      'refuse 405' => const Refuse(
+        RefusalStatus.methodNotAllowed,
+        'refused body',
+      ),
       'bad response' => Record(response: JsonObject.of({'at': DateTime(2026)})),
       _ => Record(response: JsonObject.of({'ok': vouched})),
     };
@@ -527,6 +531,14 @@ void main() {
       });
     }
 
+    test('a 405 from the check also names the method allowed', () async {
+      await start(refusalHeaders: chosen);
+      final response = await rawResponse(body: 'refuse 405');
+      expect(response, startsWith('HTTP/1.1 405'));
+      expect(response, contains('\r\nallow: POST\r\n'));
+      expect(response, contains('\r\nx-no-retry: 1\r\n'));
+    });
+
     test('a status not chosen carries none', () async {
       await start(refusalHeaders: chosen);
       final response = await rawResponse(path: '/else');
@@ -541,10 +553,19 @@ void main() {
       expect(response, isNot(contains('x-no-retry')));
     });
 
-    test('a final refusal status is exactly one not worth another try', () {
+    test('a name given twice for one status is refused at construction', () {
       expect(
-        FinalRefusalStatus.values.map((f) => f.status).toSet(),
-        RefusalStatus.values.where((s) => !s.worthAnotherTry).toSet(),
+        () => RelayServer(
+          check: _TestCheck(),
+          logbook: LogbookSocket.parse('/x')!,
+          path: RelayPath.parse('/in')!,
+          budget: const Duration(seconds: 1),
+          rate: WriteRateBound(perMinute: 1, burst: 1),
+          refusalHeaders: {
+            FinalRefusalStatus.forbidden: [noRetry, noRetry],
+          },
+        ),
+        throwsArgumentError,
       );
     });
 

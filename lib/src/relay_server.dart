@@ -143,10 +143,23 @@ final class RelayServer<V extends Object> {
     required Map<FinalRefusalStatus, List<ResponseHeader>> refusalHeaders,
     required this._now,
     required this.log,
-  }) : _refusalHeaders = {
-         for (final MapEntry(:key, :value) in refusalHeaders.entries)
-           key.status: List.unmodifiable(value),
-       };
+  }) : _refusalHeaders = _distinctNames(refusalHeaders);
+
+  /// [chosen] by status. A name given twice for one status is a bug in the
+  /// source's bin: the raw path would send two lines and dart:io would fold
+  /// them into one, so the two refusal paths would disagree.
+  static Map<RefusalStatus, List<ResponseHeader>> _distinctNames(
+    Map<FinalRefusalStatus, List<ResponseHeader>> chosen,
+  ) => {
+    for (final MapEntry(:key, :value) in chosen.entries)
+      key.status: value.map((h) => h.name).toSet().length == value.length
+          ? List.unmodifiable(value)
+          : throw ArgumentError.value(
+              value,
+              'refusalHeaders',
+              'names a header twice for ${key.name}',
+            ),
+  };
 
   /// The body cap both constructors default to.
   static const defaultMaxBodyBytes = 1024 * 1024;
@@ -461,13 +474,15 @@ final class RelayServer<V extends Object> {
     RefusalStatus status,
     String reason,
     Duration Function() left,
-  ) => _send(
-    req,
-    status.code,
-    reason,
-    left,
-    added: _refusalHeaders[status] ?? const [],
-  );
+  ) => _send(req, status.code, reason, left, added: _headersOf(status));
+
+  /// Every header a refusal of [status] carries beyond framing, on either
+  /// path: `allow` on a 405, as HTTP requires, then the source's own.
+  List<(String, String)> _headersOf(RefusalStatus status) => [
+    if (status == RefusalStatus.methodNotAllowed) ('allow', 'POST'),
+    for (final h in _refusalHeaders[status] ?? const <ResponseHeader>[])
+      (h.name, h.value),
+  ];
 
   /// [_refuse] and the recorded answer's shared body. Only those two call
   /// it, so every status a relay answers is 200 or a [RefusalStatus].
@@ -477,14 +492,14 @@ final class RelayServer<V extends Object> {
     String reason,
     Duration Function() left, {
     Uint8List? response,
-    List<ResponseHeader> added = const [],
+    List<(String, String)> added = const [],
   }) async {
     _log(status, reason);
     req.response
       ..deadline = left()
       ..statusCode = status;
-    for (final h in added) {
-      req.response.headers.add(h.name, h.value);
+    for (final (name, value) in added) {
+      req.response.headers.add(name, value);
     }
     if (response != null) {
       req.response.headers.contentType = ContentType.json;
@@ -513,8 +528,7 @@ final class RelayServer<V extends Object> {
     try {
       socket.write(
         'HTTP/1.1 ${status.code} ${status.phrase}\r\n'
-        '${status == RefusalStatus.methodNotAllowed ? 'allow: POST\r\n' : ''}'
-        '${(_refusalHeaders[status] ?? const []).map((h) => '$h\r\n').join()}'
+        '${_headersOf(status).map((h) => '${h.$1}: ${h.$2}\r\n').join()}'
         'content-length: 0\r\nconnection: close\r\n\r\n',
       );
       await socket.flush().timeout(left());

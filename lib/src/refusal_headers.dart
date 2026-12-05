@@ -3,8 +3,9 @@ library;
 
 import 'checks_deliveries.dart';
 
-/// A [RefusalStatus] whose `worthAnotherTry` is false: the same delivery
-/// would be refused the same way again, by the relay or by the check. Only these can carry a source's
+/// A [RefusalStatus] the same delivery would be refused with again, by the
+/// relay or by the check. This list is what makes a status final:
+/// `RefusalStatus.worthAnotherTry` is true for every status not in it. Only these can carry a source's
 /// refusal headers, so a header telling a sender not to retry can't reach
 /// a refusal that came from the relay's own state (busy, rate bound, the
 /// logbook), where a retry is what recovers the delivery.
