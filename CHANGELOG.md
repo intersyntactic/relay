@@ -1,3 +1,7 @@
+## 0.14.2
+
+- Requires is_logbook_client ^0.9.0 (was ^0.8.0), for the logbook 0.8.0 window. 0.9.0 reads the write socket's answer with is_logbook_format's `WriteAnswer`; the bytes it sends are unchanged. The one difference a relay can see: a `refused` line whose reason the format doesn't know now arrives as `Unanswered`, not `WriteRefused`, so the relay keeps that delivery's rate-bound room spent instead of giving it back. The answer is still 503. The real service sends only reasons the format knows. The test fake now sends the real `refused kind <kind> for user <uid>` line instead of a made-up one. is_relay's library names no client type, so a patch.
+
 ## 0.14.1
 
 - Requires is_logbook_client ^0.8.0 (was ^0.6.0), so a program on is_relay ^0.14.0 can take client 0.8.0 with `dart pub upgrade`, without moving to 0.15. The client's changes from 0.6.0 to 0.8.0 are on the read side, and is_relay only writes; its write path is unchanged and its library names no client type. The dev dependency on is_logbook_format moves to ^0.2.0, as in 0.15.0.

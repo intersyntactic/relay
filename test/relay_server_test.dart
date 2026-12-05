@@ -136,7 +136,7 @@ final class _FakeLogbook {
     final line = switch (answer) {
       _Answer.ok => 'ok $id',
       _Answer.duplicate => 'refused duplicate $id',
-      _Answer.refusedKind => 'refused kind not allowed',
+      _Answer.refusedKind => 'refused kind test-event for user 1000',
       _Answer.failed => 'failed disk',
       _Answer.notTip => 'refused not-tip ${ObjectId.of(Uint8List(2)).hex}',
       _Answer.silent => null,
