@@ -1,3 +1,8 @@
+## 0.19.0
+
+- Requires checked_json ^0.6.0 (was ^0.5.0), is_logbook_client ^0.12.0 (was ^0.11.0) and is_relayed_event_vocabulary ^0.5.0 (was ^0.4.0); the last two move only to is_shapes ^0.8.0 and checked_json ^0.6.0, and their libraries are unchanged. A minor bump: `Record` and `RecordProjection` hold checked_json's `JsonObject`, so a source moves to checked_json ^0.6.0 with it.
+- What a check may hand back is unchanged: `JsonObject.of` accepts the same values, within the same depth. checked_json 0.6.0's stricter number reading (it refuses `1e400`, a fraction whose double is whole, and on a web build a whole number at or past 2^53) is in its decoder, which a source's check calls, not is_relay. A check's refusal text changes as checked_json's does; is_relay logs it as before.
+
 ## 0.18.0
 
 - Requires is_logbook_client ^0.11.0 (was ^0.10.0) and is_relayed_event_vocabulary ^0.4.0 (was ^0.2.0), both on is_logbook_format ^0.5.0. Neither package's library changed; the move is the format's major range, which a program can resolve only one of. The relayed entry is unchanged. A minor bump: `ChecksDeliveries.source` is the vocabulary's `RelayedEventSource`, so a source moves to is_relayed_event_vocabulary ^0.4.0 with it.
