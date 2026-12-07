@@ -1,3 +1,8 @@
+## 0.18.0
+
+- Requires is_logbook_client ^0.11.0 (was ^0.10.0) and is_relayed_event_vocabulary ^0.4.0 (was ^0.2.0), both on is_logbook_format ^0.5.0. Neither package's library changed; the move is the format's major range, which a program can resolve only one of. The relayed entry is unchanged. A minor bump: `ChecksDeliveries.source` is the vocabulary's `RelayedEventSource`, so a source moves to is_relayed_event_vocabulary ^0.4.0 with it.
+- The format renames and splits write refusals (`not-the-slot` becomes `not-in-the-driver-unit` and `taking-driver-process-alive`; `pool-body` becomes `driver-line`; `not-pool-member` becomes `not-a-user-of-the-driver`) and makes `kind-may-not-follow` and `once-kind-again` bare. Each reaches is_relay as a write refused, answered 503 with the rate room given back, as before; is_relay never switches on which.
+
 ## 0.17.0
 
 - Requires is_logbook_client ^0.10.0 (was ^0.8.0) and is_relayed_event_vocabulary ^0.2.0 (was ^0.1.0), both on is_logbook_format ^0.3.0. Neither package's library changed; the move is the format's major range, which a program can resolve only one of. The wire is unchanged. A minor bump: `ChecksDeliveries.source` is the vocabulary's `RelayedEventSource`, so a source moves to is_relayed_event_vocabulary ^0.2.0 and is_docking_station_api ^0.21.0 with it.
