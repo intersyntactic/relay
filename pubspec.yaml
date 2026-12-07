@@ -11,7 +11,7 @@ environment:
 dependencies:
   checked_json: ^0.6.0
   is_logbook_client: ^0.11.0
-  is_relayed_event_vocabulary: ^0.4.0
+  is_relayed_event_vocabulary: ^0.5.0
 
 dev_dependencies:
   is_content_id: ^0.2.0
