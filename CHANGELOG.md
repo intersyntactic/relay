@@ -1,3 +1,7 @@
+## 0.20.0
+
+- Requires is_relayed_event_vocabulary ^0.6.0 (was ^0.5.0). Its one change is that `EventKey.parse` accepts only 1 to 600 printable ASCII characters (`!` to `~`). is_relay never builds or reads an `EventKey`, and the relayed entry is unchanged. A minor bump: `ChecksDeliveries.source` is the vocabulary's `RelayedEventSource`, so a source moves to is_relayed_event_vocabulary ^0.6.0 with it.
+
 ## 0.19.0
 
 - Requires checked_json ^0.6.0 (was ^0.5.0), is_logbook_client ^0.12.0 (was ^0.11.0) and is_relayed_event_vocabulary ^0.5.0 (was ^0.4.0); the last two move only to is_shapes ^0.8.0 and checked_json ^0.6.0, and their libraries are unchanged. A minor bump: `Record` and `RecordProjection` hold checked_json's `JsonObject`, so a source moves to checked_json ^0.6.0 with it.
