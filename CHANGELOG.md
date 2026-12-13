@@ -1,3 +1,8 @@
+## 0.21.0
+
+- Requires is_logbook_client ^0.13.0 (was ^0.12.0) and is_relayed_event_vocabulary ^0.7.0 (was ^0.6.0), both on is_logbook_format ^0.6.0. The vocabulary's library is unchanged; the move is the format's major range, which a program can resolve only one of. The relayed entry is unchanged. A minor bump: `ChecksDeliveries.source` is the vocabulary's `RelayedEventSource`, so a source moves to is_relayed_event_vocabulary ^0.7.0 with it.
+- The format's new refusal, `reads-not-on-trajectory`, is for an Allow, which only the airlock writes. The three final refusals added in 0.5.2 (`take-body`, `take-user-not-sender`, `driver-version-expected-body`) are for requests is_relay never sends. Any of them would reach is_relay as a write refused, answered 503 with the rate room given back, as before.
+
 ## 0.20.0
 
 - Requires is_relayed_event_vocabulary ^0.6.0 (was ^0.5.0). Its one change is that `EventKey.parse` accepts only 1 to 600 printable ASCII characters (`!` to `~`). is_relay never builds or reads an `EventKey`, and the relayed entry is unchanged. A minor bump: `ChecksDeliveries.source` is the vocabulary's `RelayedEventSource`, so a source moves to is_relayed_event_vocabulary ^0.6.0 with it.
