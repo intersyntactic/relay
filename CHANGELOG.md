@@ -1,3 +1,7 @@
+## 0.21.1
+
+- A write the logbook refuses for good (`WriteRefusal.retryLater` false, such as `kind ... for user ...` or `kind-may-not-be-root`) now logs that every retry will be refused until the relay's user or the logbook's sender table changes. Still answered 503 with the rate room given back: the refusal comes from the relay's setup or the logbook's, never from what the source sent, so a retry is what records the delivery once the setup is fixed.
+
 ## 0.21.0
 
 - Requires is_logbook_client ^0.13.0 (was ^0.12.0) and is_relayed_event_vocabulary ^0.7.0 (was ^0.6.0), both on is_logbook_format ^0.6.0. The vocabulary's library is unchanged; the move is the format's major range, which a program can resolve only one of. The relayed entry is unchanged. A minor bump: `ChecksDeliveries.source` is the vocabulary's `RelayedEventSource`, so a source moves to is_relayed_event_vocabulary ^0.7.0 with it.

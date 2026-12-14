@@ -88,7 +88,7 @@ final class _ProjectingCheck implements ChecksAndProjectsDeliveries<String> {
 }
 
 /// How the fake logbook answers a write.
-enum _Answer { ok, duplicate, refusedKind, failed, notTip, silent }
+enum _Answer { ok, duplicate, refusedKind, notYet, failed, notTip, silent }
 
 /// A logbook write service on a Unix socket, speaking its wire protocol:
 /// the request `<kind>\n<previous>\n<body>` to the end of the stream, then
@@ -141,6 +141,7 @@ final class _FakeLogbook {
       _Answer.ok => 'ok $id',
       _Answer.duplicate => 'refused duplicate $id',
       _Answer.refusedKind => 'refused kind test-event for user 1000',
+      _Answer.notYet => 'refused not-yet',
       _Answer.failed => 'failed disk',
       _Answer.notTip => 'refused not-tip ${ObjectId.of(Uint8List(2)).hex}',
       _Answer.silent => null,
@@ -336,6 +337,7 @@ void main() {
     for (final answer in [
       _Answer.failed,
       _Answer.refusedKind,
+      _Answer.notYet,
       _Answer.notTip,
     ]) {
       test('a write answered ${answer.name} is a 503, no body', () async {
@@ -343,6 +345,19 @@ void main() {
         expect(await post('x'), (503, ''));
       });
     }
+
+    test('a refusal every retry would get says so in the log', () async {
+      logbook.answer = _Answer.refusedKind;
+      expect((await post('x')).$1, 503);
+      expect(logged.last, contains('will refuse every retry'));
+    });
+
+    test('a refusal a retry can get past does not', () async {
+      logbook.answer = _Answer.notYet;
+      expect((await post('x')).$1, 503);
+      expect(logged.last, contains('refused not-yet'));
+      expect(logged.last, isNot(contains('will refuse every retry')));
+    });
 
     test('no logbook listening is a 503', () async {
       await File(logbook.socket.path).delete();

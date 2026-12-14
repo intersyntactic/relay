@@ -425,6 +425,13 @@ final class RelayServer<V extends Object> {
       ),
       // A chain start has no tip to be behind: the writer isn't one we know.
       NotTip(:final tip) => (_Outcome.absent, 'not-tip ${tip.hex}'),
+      // A 503 either way: whatever made the logbook refuse is the relay's
+      // setup or the logbook's, and once it changes a retry is recorded.
+      WriteRefused(:final refusal) when !refusal.retryLater => (
+        _Outcome.absent,
+        'refused ${refusal.why}, and will refuse every retry until the '
+            "relay's user or the logbook's sender table changes",
+      ),
       WriteRefused(:final why) => (_Outcome.absent, 'refused $why'),
       // The writer's own words: failed partway, and may be in.
       WriteFailed(:final why) => (_Outcome.unknown, 'failed $why'),
