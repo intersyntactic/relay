@@ -1,17 +1,53 @@
 # is_relay: design
 
 A relay is the public entry point for one outside source. It takes a
-delivery, checks that the source sent it, records it in the logbook, and
-only then answers. The logbook is its only way out: nothing is handed to
+delivery, checks that the source sent it, translates it, records the
+evidence and its translation in the logbook as one entry, and only then
+answers. The logbook is its only way out: nothing is handed to
 anything in-process, and downstream reads the logbook.
 
 is_relay holds what every relay shares. A relay package keeps only its
-source's check and its source's parse. is_relay depends on no relay
+source's check, its source's parse and its translator. is_relay depends on no relay
 package, and this document describes none of them. It states what is_relay
 does and what a source must supply. Each source says how it meets
 "What a source must supply", below, in its own README.
 
 After three strikes (TEMPER.md). Round 3's findings are folded in.
+
+## Why the translator runs in the relay
+
+A translator reads bytes a stranger wrote. In the relay, a translator that
+throws, loops or eats memory on crafted input stops that one source's
+relay, which already faces that input and holds that source's one secret;
+in the docking station it would stop every source. The docking station's
+side, and why one entry rather than two, is
+https://github.com/intersyntactic/docking_station/blob/main/doc/translators-in-relays-station.md.
+
+**A throw is recorded, not refused.** It is caught, `Error` included, and
+the delivery is recorded as `unreadable` with the translator's
+`nothingLearnt`. A 5xx would have the source retry the same bytes, which
+would never be recorded. **A loop or a memory blow-up is a known limit:**
+the relay dies, the source retries after the restart, and it dies again. A
+time limit is possible later (translate in an isolate killed before the
+budget ends); a memory limit isn't, since Dart has no per-isolate heap cap.
+
+**The memory is a fold over the log.** The relay subscribes to its own kind
+from the logbook's start for its whole life, and steps the translator's
+memory with `remember` only over the entries that subscription hands back,
+in the logbook's order. It binds its port only at the subscription's
+caught-up. Catching up and running live are the same code, so the memory
+after a restart is what it was before. Stepping on a write's own answer
+instead would break twice: many deliveries in flight would step one memory
+in an order the log needn't match, and a write answered "unknown" may or
+may not be in the log.
+
+`remember` reads only the entry's learnt line, which the translator wrote,
+never the evidence: hostile bytes are parsed once, on arrival, and never
+again at a restart. A learnt line this build can't read means a
+translator's learnt shape changed within a logbook lifetime, which a deploy
+must not do; the relay refuses to start (`RelayMemoryBroken`), so the
+deploy fails while the previous build runs. A logbook that goes away after
+caught-up is followed again from the last entry remembered.
 
 ## What the relay owns, and what it doesn't
 
@@ -75,15 +111,16 @@ latest, and the in-flight cap bounds all unfinished work.
    source's **write-rate bound**, or answer 429. This comes after the check
    so that only authentic deliveries spend the bound. At the door, an
    unauthenticated sender could use it up and shut out the source.
-4. **Write** it through is_logbook_client's `LogbookWriter.write`, as
-   `<source>-event` via `encodeRelayedEvent`.
+4. **Translate** it against the memory so far, and **write** the one entry
+   through is_logbook_client's `LogbookWriter.write`, as `<source>-event`
+   via `encodeRelayedDelivery`.
 5. **Answer.** `Written` or `AlreadyRecorded` → 2xx, with the check's
    response body if it gave one. Anything else, or the budget running out →
    5xx. `Refuse` → its status, never 2xx. Those are the only answers: **no
    2xx without a write.**
 
-is_relay owns every step and the order. The source supplies the check and
-the settings in "What a source must supply".
+is_relay owns every step and the order. The source supplies the check, the
+translator and the settings in "What a source must supply".
 
 ## The delivery check
 

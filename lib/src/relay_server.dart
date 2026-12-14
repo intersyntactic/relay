@@ -1,5 +1,5 @@
 /// The HTTP front every relay shares: refuse at the door, read the body,
-/// check it, record it in the logbook, and only then answer.
+/// check it, translate it, record it in the logbook, and only then answer.
 library;
 
 import 'dart:async';
@@ -9,14 +9,17 @@ import 'dart:typed_data';
 
 import 'package:checked_json/checked_json.dart';
 import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
-    show encodeRelayedEvent;
+    show RelayedEvent, TranslatesRelayedEvents, encodeRelayedDelivery;
 import 'package:is_logbook_client/is_logbook_client.dart';
+import 'package:is_logbook_format/is_logbook_format.dart'
+    show SenderWritableKind;
 
 import 'checks_deliveries.dart';
 import 'refusal_headers.dart';
+import 'translator_memory.dart';
 import 'write_rate_bound.dart';
 
-/// Where a logbook service's write socket is: an absolute filesystem path.
+/// Where one of a logbook service's sockets is: an absolute filesystem path.
 final class LogbookSocket {
   const LogbookSocket._(this.path);
 
@@ -67,11 +70,18 @@ final class RelayPath {
 /// pass `refusalHeaders` to add headers, such as one telling it not to
 /// retry, to every refusal with a final status it chooses: the relay's own
 /// (404, 405, 413 at the door) as well as its check's.
-final class RelayServer<V extends Object> {
+///
+/// It runs its source's translator on every delivery it records, and the
+/// entry holds the translation beside the evidence. The translator's memory
+/// is a fold over the relay's own entries as the logbook hands them back,
+/// and [run] opens the port only once that fold has caught up.
+final class RelayServer<V extends Object, S, L> {
   /// A relay that records each authentic delivery exactly as it arrived.
   RelayServer({
     required ChecksDeliveries<V> check,
+    required TranslatesRelayedEvents<S, L> translator,
     required LogbookSocket logbook,
+    required SubscribesToOwnEntries ownEntries,
     required RelayPath path,
     required Duration budget,
     required WriteRateBound rate,
@@ -87,7 +97,9 @@ final class RelayServer<V extends Object> {
                Record(:final response) => _recording(body, response),
                final Refuse refusal => _Refusing(refusal),
              },
+         translator: translator,
          logbook: logbook,
+         ownEntries: ownEntries,
          path: path,
          budget: budget,
          rate: rate,
@@ -103,7 +115,9 @@ final class RelayServer<V extends Object> {
   /// recorded.
   RelayServer.projecting({
     required ChecksAndProjectsDeliveries<V> check,
+    required TranslatesRelayedEvents<S, L> translator,
     required LogbookSocket logbook,
+    required SubscribesToOwnEntries ownEntries,
     required RelayPath path,
     required Duration budget,
     required WriteRateBound rate,
@@ -120,7 +134,9 @@ final class RelayServer<V extends Object> {
                  _recording(_encode(projection), response),
                final Refuse refusal => _Refusing(refusal),
              },
+         translator: translator,
          logbook: logbook,
+         ownEntries: ownEntries,
          path: path,
          budget: budget,
          rate: rate,
@@ -134,7 +150,9 @@ final class RelayServer<V extends Object> {
   RelayServer._({
     required this.check,
     required this._decide,
+    required TranslatesRelayedEvents<S, L> translator,
     required this.logbook,
+    required SubscribesToOwnEntries ownEntries,
     required this.path,
     required this.budget,
     required this.rate,
@@ -143,7 +161,8 @@ final class RelayServer<V extends Object> {
     required Map<FinalRefusalStatus, List<ResponseHeader>> refusalHeaders,
     required this._now,
     required this.log,
-  }) : _refusalHeaders = _distinctNames(refusalHeaders);
+  }) : _refusalHeaders = _distinctNames(refusalHeaders),
+       _memory = TranslatorMemory(translator, subscribe: ownEntries, log: log);
 
   /// [chosen] by status. A name given twice for one status is a bug in the
   /// source's bin: the raw path would send two lines and dart:io would fold
@@ -238,22 +257,56 @@ final class RelayServer<V extends Object> {
   final DateTime Function() _now;
   int _inFlight = 0;
 
+  /// The source's translator, and its memory of this relay's own entries.
+  final TranslatorMemory<S, L> _memory;
+
   /// The time kept back for an answer to go out. The write's timeout leaves
   /// it, so an answer after a write fits inside the budget; an answer is
   /// never given less, so a refusal can still reach the sender.
   static const _leastToAnswer = Duration(milliseconds: 250);
 
-  /// Serves [server] until it closes, each request on its own.
+  /// Catches up on the relay's own entries, then binds [address] and
+  /// [port], hands the bound server to [onListening], and serves until the
+  /// server closes.
+  ///
+  /// Nothing is bound before the translator's memory has caught up, so no
+  /// request can wait on a port nobody reads. [onListening] is where a bin
+  /// says it is listening, so that line can't come early either.
+  ///
+  /// Throws [RelayMemoryBroken] when the memory can't be rebuilt: before
+  /// binding, or later, after closing the server. Its caller exits non-zero.
   ///
   /// An `Error` from a request is a bug, in the relay or in the source's
   /// check, and is not caught: it ends the process, and the deployment
   /// restarts it. So a check must turn any input into a [Refuse] or an
-  /// `Exception` (answered 500), never an `Error`.
-  Future<void> serve(HttpServer server) =>
-      server.forEach((req) => unawaited(handle(req)));
+  /// `Exception` (answered 500), never an `Error`. A translator's throw is
+  /// different: it is recorded as unreadable.
+  Future<void> run(
+    InternetAddress address,
+    int port, {
+    required void Function(HttpServer server) onListening,
+  }) async {
+    final caughtUp = Completer<void>();
+    final following = _memory.follow(caughtUp);
+    HttpServer? server;
+    try {
+      // [following] completes first only by throwing, or after a stop.
+      await Future.any([caughtUp.future, following]);
+      if (!caughtUp.isCompleted) return;
+      server = await HttpServer.bind(address, port);
+      onListening(server);
+      await Future.any([
+        server.forEach((req) => unawaited(_handleOne(req))),
+        following,
+      ]);
+    } finally {
+      await server?.close(force: true);
+      await _memory.stop();
+    }
+  }
 
   /// Handles one request.
-  Future<void> handle(HttpRequest req) async {
+  Future<void> _handleOne(HttpRequest req) async {
     final clock = Stopwatch()..start();
     Duration left() {
       final rest = budget - clock.elapsed;
@@ -374,7 +427,18 @@ final class RelayServer<V extends Object> {
       return _refuse(req, RefusalStatus.tooManyRequests, 'rate bound', left);
     }
 
-    final (outcome, why) = await _write(recording.bytes, clock);
+    final event = RelayedEvent(
+      source: check.source,
+      receivedAt: _now(),
+      bytes: recording.bytes,
+    );
+    final (translations, learnt) = _memory.translate(event);
+    final (kind, entry) = encodeRelayedDelivery(
+      event,
+      translations: translations,
+      learnt: learnt,
+    );
+    final (outcome, why) = await _write(kind, entry, clock);
     switch (outcome) {
       case _Outcome.recorded:
         return _send(req, 200, why, left, response: recording.response);
@@ -390,18 +454,17 @@ final class RelayServer<V extends Object> {
     }
   }
 
-  /// Writes [bytes] in what remains of the budget by [clock], keeping back
-  /// the time an answer needs, and says what became of it.
+  /// Writes [entry] as [kind] in what remains of the budget by [clock],
+  /// keeping back the time an answer needs, and says what became of it.
   ///
   /// The relay's own `LogbookWriter`, whose timeout is that remainder: it
   /// destroys its socket when that runs out, so the write ends inside the
   /// budget and nothing waits on it after.
-  Future<(_Outcome, String)> _write(Uint8List bytes, Stopwatch clock) async {
-    final (kind, entry) = encodeRelayedEvent(
-      check.source,
-      at: _now().toUtc(),
-      bytes: bytes,
-    );
+  Future<(_Outcome, String)> _write(
+    SenderWritableKind kind,
+    Uint8List entry,
+    Stopwatch clock,
+  ) async {
     final remaining = budget - clock.elapsed - _leastToAnswer;
     if (remaining <= Duration.zero) {
       return (_Outcome.absent, 'budget spent before write');

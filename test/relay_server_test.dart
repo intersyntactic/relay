@@ -5,7 +5,13 @@ import 'dart:typed_data';
 
 import 'package:checked_json/checked_json.dart';
 import 'package:is_content_id/is_content_id.dart' show ObjectId;
-import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart';
+import 'package:is_logbook_client/is_logbook_client.dart'
+    show CaughtUp, Entry, ReadRefused, ReadUnreachable, Subscribed;
+import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
+    hide Unreadable;
+import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
+    as vocabulary
+    show Unreadable;
 import 'package:is_logbook_format/is_logbook_format.dart' show Kind;
 import 'package:is_relay/is_relay.dart';
 import 'package:test/test.dart';
@@ -87,6 +93,68 @@ final class _ProjectingCheck implements ChecksAndProjectsDeliveries<String> {
   }
 }
 
+/// A translator whose memory is every body it has learnt, in order. It
+/// learns a body's text, translates every body as nothing to admit, and
+/// throws on a body of `crash`, as a parser would on hostile bytes. Each
+/// call records the memory it translated against.
+final class _WordTranslator
+    implements TranslatesRelayedEvents<List<String>, String> {
+  final memories = <List<String>>[];
+
+  @override
+  RelayedEventSource get source => RelayedEventSource.parse('test')!;
+
+  @override
+  List<String> get start => const [];
+
+  @override
+  String get nothingLearnt => '';
+
+  @override
+  (Translations, String) translate(List<String> memory, RelayedEvent event) {
+    memories.add(memory);
+    final text = utf8.decode(event.bytes);
+    if (text == 'crash') throw RangeError('crafted input');
+    return (Translations.one(const NothingToAdmit()), text);
+  }
+
+  @override
+  List<String> remember(List<String> memory, String learnt) =>
+      learnt.isEmpty ? memory : [...memory, learnt];
+
+  @override
+  String? learntFromJson(JsonObject json) => json.stringOrNull('word');
+
+  @override
+  JsonObject learntToJson(String learnt) => JsonObject.of({'word': learnt});
+}
+
+/// The entry for a delivery of [text] that taught [learnt], as the logbook
+/// would hand it back to the relay that wrote it.
+Entry _ownEntry(String text, {JsonObject? learnt}) {
+  final translator = _WordTranslator();
+  final (kind, body) = encodeRelayedDelivery(
+    RelayedEvent(
+      source: translator.source,
+      receivedAt: DateTime.utc(2026),
+      bytes: utf8.encode(text),
+    ),
+    translations: Translations.one(const NothingToAdmit()),
+    learnt: learnt ?? translator.learntToJson(text),
+  );
+  final recorded = Uint8List.fromList([
+    ...utf8.encode('${kind.name}\n\n'),
+    ...body,
+  ]);
+  return Entry(
+    id: ObjectId.of(recorded),
+    kind: kind,
+    previous: null,
+    trajectory: null,
+    recorded: recorded,
+  );
+}
+
 /// How the fake logbook answers a write.
 enum _Answer { ok, duplicate, refusedKind, notYet, failed, notTip, silent }
 
@@ -124,6 +192,34 @@ final class _FakeLogbook {
   /// While set, no answer is sent until it completes.
   Completer<void>? hold;
 
+  /// The entries the relay's subscription hands on before its caught-up.
+  final backlog = <Entry>[];
+
+  /// While set, the subscription's caught-up waits until it completes.
+  Completer<void>? holdCaughtUp;
+
+  /// Where each subscription the relay opened started after.
+  final subscribedFrom = <ObjectId?>[];
+
+  /// The subscription open now.
+  StreamController<Subscribed>? live;
+
+  /// The relay's subscription to its own entries: [backlog] after `from`,
+  /// a caught-up, then each entry written while it is open.
+  Stream<Subscribed> subscribe(RelayedEventSource source, ObjectId? from) {
+    subscribedFrom.add(from);
+    final out = live = StreamController<Subscribed>();
+    Future<void>(() async {
+      final after = from == null
+          ? 0
+          : backlog.indexWhere((e) => e.id == from) + 1;
+      backlog.skip(after).forEach(out.add);
+      await holdCaughtUp?.future;
+      if (!out.isClosed) out.add(const CaughtUp(null));
+    });
+    return out.stream;
+  }
+
   Future<void> _serve(Socket s) async {
     _open.add(s);
     final b = BytesBuilder();
@@ -137,6 +233,19 @@ final class _FakeLogbook {
     if (!called.isCompleted) called.complete();
     await hold?.future;
     final id = ObjectId.of(request).hex;
+    if (answer == _Answer.ok) {
+      final (kind, _) = parse(request);
+      final echoed = Entry(
+        id: ObjectId.of(request),
+        kind: kind,
+        previous: null,
+        trajectory: null,
+        recorded: request,
+      );
+      backlog.add(echoed);
+      final open = live;
+      if (open != null && !open.isClosed) open.add(echoed);
+    }
     final line = switch (answer) {
       _Answer.ok => 'ok $id',
       _Answer.duplicate => 'refused duplicate $id',
@@ -181,11 +290,14 @@ final class _FakeLogbook {
 void main() {
   late HttpServer server;
   late _TestCheck check;
+  late _WordTranslator translator;
+  late Future<void> running;
   late _ProjectingCheck projector;
   late _FakeLogbook logbook;
   late List<String> logged;
   late Uri url;
   var started = false;
+  var bound = false;
 
   Future<void> start({
     Duration budget = const Duration(seconds: 2),
@@ -194,48 +306,66 @@ void main() {
     int maxInFlight = 8,
     bool projecting = false,
     Map<FinalRefusalStatus, List<ResponseHeader>> refusalHeaders = const {},
+    void Function(_FakeLogbook logbook)? before,
   }) async {
     started = true;
+    bound = false;
     check = _TestCheck();
     projector = _ProjectingCheck();
+    translator = _WordTranslator();
     logbook = await _FakeLogbook.start();
+    before?.call(logbook);
     logged = [];
-    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    url = Uri.parse('http://127.0.0.1:${server.port}/in');
+    final listening = Completer<void>();
     final relayPath = RelayPath.parse('/in')!;
     final rate = WriteRateBound(perMinute: 1, burst: burst);
-    unawaited(
-      (projecting
-              ? RelayServer.projecting(
-                  check: projector,
-                  logbook: logbook.socket,
-                  path: relayPath,
-                  budget: budget,
-                  rate: rate,
-                  maxBodyBytes: maxBodyBytes,
-                  maxInFlight: maxInFlight,
-                  refusalHeaders: refusalHeaders,
-                  log: logged.add,
-                )
-              : RelayServer(
-                  check: check,
-                  logbook: logbook.socket,
-                  path: relayPath,
-                  budget: budget,
-                  rate: rate,
-                  maxBodyBytes: maxBodyBytes,
-                  maxInFlight: maxInFlight,
-                  refusalHeaders: refusalHeaders,
-                  log: logged.add,
-                ))
-          .serve(server),
-    );
+    running =
+        (projecting
+                ? RelayServer.projecting(
+                    check: projector,
+                    translator: translator,
+                    logbook: logbook.socket,
+                    ownEntries: logbook.subscribe,
+                    path: relayPath,
+                    budget: budget,
+                    rate: rate,
+                    maxBodyBytes: maxBodyBytes,
+                    maxInFlight: maxInFlight,
+                    refusalHeaders: refusalHeaders,
+                    log: logged.add,
+                  )
+                : RelayServer(
+                    check: check,
+                    translator: translator,
+                    logbook: logbook.socket,
+                    ownEntries: logbook.subscribe,
+                    path: relayPath,
+                    budget: budget,
+                    rate: rate,
+                    maxBodyBytes: maxBodyBytes,
+                    maxInFlight: maxInFlight,
+                    refusalHeaders: refusalHeaders,
+                    log: logged.add,
+                  ))
+            .run(
+              InternetAddress.loopbackIPv4,
+              0,
+              onListening: (boundServer) {
+                server = boundServer;
+                bound = true;
+                url = Uri.parse('http://127.0.0.1:${boundServer.port}/in');
+                listening.complete();
+              },
+            );
+    // A run that ends before listening (a broken memory) ends the wait too.
+    await Future.any([listening.future, running]);
   }
 
   tearDown(() async {
     if (!started) return;
     started = false;
-    await server.close(force: true);
+    if (bound) await server.close(force: true);
+    await running.catchError((Object _) {});
     await logbook.stop();
   });
 
@@ -316,8 +446,12 @@ void main() {
         expect(jsonDecode(body), {'ok': 'good'});
         final (kind, entry) = _FakeLogbook.parse(logbook.requests.single);
         expect(kind.name, 'test-event');
-        final event = RelayedEvent.read(ObjectId.of(Uint8List(1)), kind, entry);
-        expect(utf8.decode(event!.bytes), 'hello');
+        final delivery = RelayedDelivery.read(
+          ObjectId.of(Uint8List(1)),
+          kind,
+          entry,
+        );
+        expect(utf8.decode(delivery!.event.bytes), 'hello');
       },
     );
 
@@ -572,7 +706,9 @@ void main() {
       expect(
         () => RelayServer(
           check: _TestCheck(),
+          translator: _WordTranslator(),
           logbook: LogbookSocket.parse('/x')!,
+          ownEntries: subscribeOnLogbook(LogbookSocket.parse('/y')!),
           path: RelayPath.parse('/in')!,
           budget: const Duration(seconds: 1),
           rate: WriteRateBound(perMinute: 1, burst: 1),
@@ -657,8 +793,12 @@ void main() {
       expect(jsonDecode(body), {'ok': 'good'});
       final (kind, entry) = _FakeLogbook.parse(logbook.requests.single);
       expect(kind.name, 'test-event');
-      final event = RelayedEvent.read(ObjectId.of(Uint8List(1)), kind, entry);
-      expect(jsonDecode(utf8.decode(event!.bytes)), {
+      final delivery = RelayedDelivery.read(
+        ObjectId.of(Uint8List(1)),
+        kind,
+        entry,
+      );
+      expect(jsonDecode(utf8.decode(delivery!.event.bytes)), {
         'projection': 1,
         'text': 'hi',
       });
@@ -668,10 +808,13 @@ void main() {
       await post(withToken);
       final request = logbook.requests.single;
       final (kind, entry) = _FakeLogbook.parse(request);
-      final event = RelayedEvent.read(ObjectId.of(Uint8List(1)), kind, entry);
-      // The entry holds the recorded bytes base64-encoded, so a search of the
-      // request as sent can't see them: decode first.
-      expect(utf8.decode(event!.bytes), isNot(contains('SECRET')));
+      final delivery = RelayedDelivery.read(
+        ObjectId.of(Uint8List(1)),
+        kind,
+        entry,
+      );
+      expect(utf8.decode(delivery!.event.bytes), isNot(contains('SECRET')));
+      expect(utf8.decode(request), isNot(contains('SECRET')));
     });
 
     test('a projection checked_json refuses to build is a 500, nothing '
@@ -719,5 +862,115 @@ void main() {
     logbook.hold!.complete();
     expect((await first).$1, 200);
     expect((await post('third')).$1, 200);
+  });
+  group("the translator's memory", () {
+    /// The recorded delivery of the [n]th write.
+    RelayedDelivery written(int n) {
+      final (kind, body) = _FakeLogbook.parse(logbook.requests[n]);
+      return RelayedDelivery.read(ObjectId.of(Uint8List(1)), kind, body)!;
+    }
+
+    test(
+      'records the translation and what was learnt beside the evidence',
+      () async {
+        await start();
+        expect((await post('hello')).$1, 200);
+        final delivery = written(0);
+        expect(delivery.translation.translations.items, [
+          isA<NothingToAdmit>(),
+        ]);
+        expect(delivery.learnt, JsonObject.of({'word': 'hello'}));
+        expect(utf8.decode(delivery.event.bytes), 'hello');
+      },
+    );
+
+    test('folds the backlog before the port opens', () async {
+      await start(
+        before: (l) => l.backlog.addAll([_ownEntry('a'), _ownEntry('b')]),
+      );
+      await post('c');
+      expect(translator.memories.single, ['a', 'b']);
+    });
+
+    test('binds nothing until caught up', () async {
+      final hold = Completer<void>();
+      final starting = start(before: (l) => l.holdCaughtUp = hold);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(bound, isFalse);
+      hold.complete();
+      await starting;
+      expect(bound, isTrue);
+    });
+
+    test("remembers its own writes as the logbook hands them back", () async {
+      await start();
+      await post('first');
+      await post('second');
+      expect(translator.memories, [
+        <String>[],
+        ['first'],
+      ]);
+    });
+
+    test('a translator that throws is recorded as unreadable, having '
+        'learnt nothing, and answered 200', () async {
+      await start();
+      expect((await post('crash')).$1, 200);
+      final delivery = written(0);
+      expect(delivery.translation.translations.items, [
+        isA<vocabulary.Unreadable>(),
+      ]);
+      expect(delivery.learnt, JsonObject.of({'word': ''}));
+      expect(utf8.decode(delivery.event.bytes), 'crash');
+      expect(logged, contains('test relay: translator threw RangeError'));
+    });
+
+    test('a recorded throw does not stop the relay starting again', () async {
+      await start(
+        before: (l) => l.backlog.add(
+          _ownEntry('crash', learnt: JsonObject.of({'word': ''})),
+        ),
+      );
+      await post('after');
+      expect(translator.memories.single, isEmpty);
+    });
+
+    test(
+      'a learnt line it cannot read refuses to start, binding nothing',
+      () async {
+        await expectLater(
+          start(
+            before: (l) => l.backlog.add(
+              _ownEntry('a', learnt: JsonObject.of({'other': 1})),
+            ),
+          ),
+          throwsA(isA<RelayMemoryBroken>()),
+        );
+        expect(bound, isFalse);
+      },
+    );
+
+    test('a logbook that goes away is followed again from the last entry '
+        'remembered', () async {
+      final first = _ownEntry('a');
+      await start(before: (l) => l.backlog.add(first));
+      logbook.live!.addError(const ReadUnreachable('gone'));
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      expect(logbook.subscribedFrom, [null, first.id]);
+      await post('b');
+      expect(translator.memories.single, ['a']);
+    });
+
+    test('a logbook that refuses the kind after caught up ends the run and '
+        'closes the port', () async {
+      await start();
+      final port = server.port;
+      logbook.live!.addError(const ReadRefused('not-granted test-event'));
+      await expectLater(running, throwsA(isA<RelayMemoryBroken>()));
+      await expectLater(
+        Socket.connect(InternetAddress.loopbackIPv4, port),
+        throwsA(isA<SocketException>()),
+      );
+    });
   });
 }
