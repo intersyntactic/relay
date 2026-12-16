@@ -1,10 +1,10 @@
 ## 0.22.0
 
-- **The relay runs its source's translator** (https://github.com/intersyntactic/docking_station/blob/main/doc/translators-in-relays-station.md). Each delivery becomes one entry holding the translations, what the translator learnt, and the evidence, as is_relayed_event_vocabulary 0.9.0's `encodeRelayedDelivery` writes it. `RelayServer` and `RelayServer.projecting` take a `translator` (`TranslatesRelayedEvents<S, L>`) and `ownEntries`, the subscription to the relay's own kind (`subscribeOnLogbook(readSocket)` in a deployment). `RelayServer` gains the type parameters `S` and `L`.
-- **`run(address, port, onListening:)` replaces `serve(server)` and `handle(req)`.** It folds the relay's own entries into the translator's memory, and binds the port only at the subscription's caught-up, then calls `onListening`, where a bin prints its listening line. It throws `RelayMemoryBroken` when the memory can't be rebuilt.
-- A translator that throws, `Error` included, is recorded as unreadable with its `nothingLearnt`, and answered 200.
-- A relay's user needs `reads: <user> <source>-event` in the logbook's sender table, live before this version starts. A deployment passes the read socket as `LOGBOOK_READ_SOCKET`.
-- Requires is_logbook_client ^0.14.0 (was ^0.13.0), is_relayed_event_vocabulary ^0.9.0 (was ^0.7.0) and is_logbook_format ^0.9.0, and depends directly on is_logbook_format and is_content_id, whose `SenderWritableKind` and `ObjectId` it names.
+- **The relay runs its source's translator** (https://github.com/intersyntactic/docking_station/blob/main/doc/translators-in-relays-station.md). `RelayServer` and `RelayServer.projecting` take a `translator`, is_relayed_event_vocabulary's `TranslatesRelayedEvents`, which keeps nothing between deliveries. Each delivery becomes one entry, a head line holding `receivedAt` and the translations followed by the evidence, as the vocabulary's `encodeRelayedDelivery` writes it. It replaces the `{"at","bytes"}` entry.
+- A translator that throws, `Error` included, is recorded as unreadable and answered 200.
+- A translator for a different source than the check's is refused at construction with an `ArgumentError`.
+- `serve(server)` and `handle(req)` are unchanged, and the relay still reads nothing from the logbook: its user needs only the line that lets it write `<source>-event`.
+- Requires is_relayed_event_vocabulary ^0.11.0 (was ^0.7.0) and is_logbook_client ^0.14.0 (was ^0.13.0), both on is_logbook_format ^0.9.0, which it now depends on directly for `SenderWritableKind`.
 
 ## 0.21.1
 

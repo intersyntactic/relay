@@ -24,30 +24,22 @@ side, and why one entry rather than two, is
 https://github.com/intersyntactic/docking_station/blob/main/doc/translators-in-relays-station.md.
 
 **A throw is recorded, not refused.** It is caught, `Error` included, and
-the delivery is recorded as `unreadable` with the translator's
-`nothingLearnt`. A 5xx would have the source retry the same bytes, which
+the delivery is recorded as `unreadable`. A 5xx would have the source retry the same bytes, which
 would never be recorded. **A loop or a memory blow-up is a known limit:**
 the relay dies, the source retries after the restart, and it dies again. A
 time limit is possible later (translate in an isolate killed before the
 budget ends); a memory limit isn't, since Dart has no per-isolate heap cap.
 
-**The memory is a fold over the log.** The relay subscribes to its own kind
-from the logbook's start for its whole life, and steps the translator's
-memory with `remember` only over the entries that subscription hands back,
-in the logbook's order. It binds its port only at the subscription's
-caught-up. Catching up and running live are the same code, so the memory
-after a restart is what it was before. Stepping on a write's own answer
-instead would break twice: many deliveries in flight would step one memory
-in an order the log needn't match, and a write answered "unknown" may or
-may not be in the log.
-
-`remember` reads only the entry's learnt line, which the translator wrote,
-never the evidence: hostile bytes are parsed once, on arrival, and never
-again at a restart. A learnt line this build can't read means a
-translator's learnt shape changed within a logbook lifetime, which a deploy
-must not do; the relay refuses to start (`RelayMemoryBroken`), so the
-deploy fails while the previous build runs. A logbook that goes away after
-caught-up is followed again from the last entry remembered.
+**The translator keeps nothing between deliveries.** It reads one
+delivery's bytes and says what the platform shows in them, never a
+conclusion that needs an earlier delivery. Anything that needs context,
+such as whether a reaction lands on one of the agent's own messages, is
+decided downstream, by the docking station, which reads every entry in the
+logbook's order. A relay that remembered would have to rebuild its memory
+from its own entries before serving, would lag its own writes by a round
+trip to the logbook, and would serve on stale memory whenever that read
+went away; a stateless relay has none of these. The constructor refuses a
+translator for a different source than the check's.
 
 ## What the relay owns, and what it doesn't
 
@@ -111,7 +103,7 @@ latest, and the in-flight cap bounds all unfinished work.
    source's **write-rate bound**, or answer 429. This comes after the check
    so that only authentic deliveries spend the bound. At the door, an
    unauthenticated sender could use it up and shut out the source.
-4. **Translate** it against the memory so far, and **write** the one entry
+4. **Translate** it, and **write** the one entry
    through is_logbook_client's `LogbookWriter.write`, as `<source>-event`
    via `encodeRelayedDelivery`.
 5. **Answer.** `Written` or `AlreadyRecorded` → 2xx, with the check's
@@ -182,9 +174,10 @@ most of a delivery is fields no translator reads, and keeping them would
 only grow the logbook and its backups. Record raw when the raw bytes are
 worth keeping as they arrived and hold nothing that must not be stored.
 
-The entry's shape (`{"at","bytes"}`) is the same for both kinds, so the
-docking station reads them the same way. Only the source's translator reads
-what is in `bytes`, and for a source that starts projecting, it must read
+The entry's shape (a head line holding `receivedAt` and the translations,
+then the evidence) is the same for both kinds, so the docking station reads
+them the same way. Only the source's translator reads the evidence, and for
+a source that starts projecting, it must read
 both the raw entries already in the logbook and the projections after them.
 A projection must:
 
@@ -288,12 +281,12 @@ for its source.
 
 ## Storage
 
-`{"at", "bytes"}` stays: it is the docking station's format, and nothing
-about correctness depends on changing it. With `at`, every write is a new
-entry, so a resend is a second entry with the same `EventKey`, which the
+The entry is is_relayed_event_vocabulary's: a head line
+`{"headFormat", "receivedAt", "translations"}`, then the evidence bytes
+unparsed. With `receivedAt`, every write is a new entry, so a resend is a second entry with the same `EventKey`, which the
 docking station decides once.
 
-Recording the bytes alone, with no `at`, would make an exact resend
+Recording the bytes alone, with no `receivedAt`, would make an exact resend
 `AlreadyRecorded` and save the entry. That is an **optional storage
 optimisation**, not protection. It only holds while every relay writes
 `previous` as `-` (each event starts its own chain). Correctness must not
@@ -335,7 +328,7 @@ sites on the box take large uploads, so it stays unset. A relay's own
 set them.
 
 **Replays and floods each write a permanent entry** (owner: is_relay).
-With `at` in every body, each exact replay is a new entry, and a captured
+With `receivedAt` in every head, each exact replay is a new entry, and a captured
 sender-only token can write distinct ones. The logbook only grows. A coarse
 per-source write-rate bound, checked after the check, caps both. Its cost is
 the cost of any flood bound: while one source is flooded, its honest

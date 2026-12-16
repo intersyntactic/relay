@@ -10,12 +10,19 @@ environment:
 
 dependencies:
   checked_json: ^0.6.0
-  is_content_id: ^0.2.1
   is_logbook_client: ^0.14.0
   is_logbook_format: ^0.9.0
-  is_relayed_event_vocabulary: ^0.9.0
+  is_relayed_event_vocabulary: ^0.11.0
 
 dev_dependencies:
+  is_content_id: ^0.2.1
   lints: ^6.1.0
   test: ^1.33.0
 
+
+# Until is_relayed_event_vocabulary 0.11.0 is published.
+dependency_overrides:
+  is_relayed_event_vocabulary:
+    git:
+      url: https://github.com/intersyntactic/relayed_event_vocabulary
+      ref: a599a352d1ff65823b8f6f23a7f2c37b211b42a4

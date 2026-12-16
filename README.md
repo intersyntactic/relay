@@ -31,30 +31,20 @@ final class ExampleCheck implements ChecksDeliveries<ExampleSignature> {
       ...; // Record(response: ...) or Refuse(status, reason)
 }
 
-await RelayServer(
+final relay = RelayServer(
   check: ExampleCheck(...),
-  translator: ExampleTranslator(),
+  translator: ExampleTranslator(), // for the same source as the check
   logbook: LogbookSocket.parse(env['LOGBOOK_SOCKET'] ?? '')!,
-  ownEntries: subscribeOnLogbook(
-    LogbookSocket.parse(env['LOGBOOK_READ_SOCKET'] ?? '')!,
-  ),
   path: RelayPath.parse('/example/events')!,
   budget: const Duration(milliseconds: 2500), // inside the source's deadline
   rate: WriteRateBound(perMinute: 600, burst: 60),
-).run(
-  InternetAddress.loopbackIPv4,
-  8090,
-  onListening: (server) => print('example relay on ${server.port}'),
 );
+final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 8090);
+print('example relay on ${server.port}');
+await relay.serve(server);
 ```
 
 `RelayServer`:
-
-- **Catches up before it listens.** It subscribes to its own kind from the
-  logbook's start and folds each entry's learnt line into the translator's
-  memory with `remember`. Only at the subscription's caught-up does it bind
-  the port and call `onListening`, so no request waits on a port nobody
-  reads, and a bin can't print its listening line early.
 
 - **Refuses at the door** (wrong path or method, a length over the cap, too
   many requests in flight, or the header check), dropping the connection
@@ -63,13 +53,13 @@ await RelayServer(
 - **Checks it.** The check sees a view it can't write to, so for a raw
   source the bytes recorded are the bytes checked.
 - **Takes room** from the source's write-rate bound.
-- **Translates it** against the memory so far. A translator that throws
-  (hostile bytes often reach a parser's `RangeError`) is recorded as
-  `unreadable`, having learnt its `nothingLearnt`, and answered like any
+- **Translates it.** The translator keeps nothing between deliveries. One
+  that throws (hostile bytes often reach a parser's `RangeError`) is
+  recorded as `unreadable`, and answered like any
   recorded delivery: a 5xx would have the source retry the same bytes, which
   would never be recorded.
 - **Writes the delivery** as `<source>-event`: one entry holding the
-  translations, what the translator learnt, and the evidence, via
+  translations and the evidence, via
   is_relayed_event_vocabulary's `encodeRelayedDelivery`, with the budget that
   remains as the write's timeout.
 - **Answers 2xx** only on `Written` or `AlreadyRecorded`. Every other answer
@@ -88,7 +78,7 @@ verdict has no `Record`, so it can't record the raw body on any path:
 ProjectedVerdict checkBody(ExampleToken token, Uint8List body) =>
     ...; // RecordProjection(activity.projection(), response: ...) or Refuse(...)
 
-await RelayServer.projecting(check: ExampleProjectingCheck(...), ...).run(...);
+await RelayServer.projecting(check: ExampleProjectingCheck(...), ...).serve(server);
 ```
 
 The relay encodes the projection as JSON and records it where a raw source's
@@ -101,37 +91,16 @@ check throws and is answered 500. A projection or response nested more than
 
 A check turns any input into a `Refuse` or, at worst, an `Exception`
 (answered 500). It never throws an `Error`: an `Error` is a bug, and
-`run` doesn't catch it, so the process ends and the deployment restarts
+`serve` doesn't catch it, so the process ends and the deployment restarts
 it. A translator is the exception: see above.
-
-### The translator's memory
-
-The memory is a fold over the relay's own entries as the logbook hands them
-back, live or after a restart, so it is the same either way. It is stepped
-only from the subscription, never from a write's answer: many deliveries
-are in flight at once, and a write answered "unknown" may or may not be in
-the log. A delivery taken a few milliseconds after another may not see its
-memory yet; no source promises an order.
-
-`remember` reads only the learnt line, the relay's own JSON: the bytes a
-stranger sent are parsed once, when they arrive, never again at a restart.
-
-When the logbook goes away after caught-up, the relay follows again from the
-last entry it remembered, with backoff. `run` throws `RelayMemoryBroken`,
-before binding or after closing the port, when the memory can't be rebuilt:
-a learnt line the translator can't read (a learnt shape changed within a
-logbook lifetime, which a deploy must not do), or a logbook that refuses or
-can't read the kind. The bin exits non-zero, so the deploy fails while the
-previous build still runs.
 
 It keeps no record of what it has seen. The docking station decides each
 `EventKey` once, so a duplicate costs only a logbook entry.
 
 ## Deploy
 
-The relay's user needs two sender-table lines: it writes `<source>-event`,
-and `reads: <user> <source>-event`. Without the read grant the subscription
-is refused, the relay never catches up, and it never opens its port.
+The relay's user needs one sender-table line: it writes `<source>-event`.
+It reads nothing from the logbook.
 
 Run it on loopback behind a TLS proxy. The proxy must log no `Authorization`
 header and no request body, and must bound header reads and connections:

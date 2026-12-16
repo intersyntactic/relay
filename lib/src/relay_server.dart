@@ -9,14 +9,18 @@ import 'dart:typed_data';
 
 import 'package:checked_json/checked_json.dart';
 import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
-    show RelayedEvent, TranslatesRelayedEvents, encodeRelayedDelivery;
-import 'package:is_logbook_client/is_logbook_client.dart';
+    show
+        RelayedEvent,
+        TranslatesRelayedEvents,
+        Translations,
+        Unreadable,
+        encodeRelayedDelivery;
+import 'package:is_logbook_client/is_logbook_client.dart' hide Unreadable;
 import 'package:is_logbook_format/is_logbook_format.dart'
     show SenderWritableKind;
 
 import 'checks_deliveries.dart';
 import 'refusal_headers.dart';
-import 'translator_memory.dart';
 import 'write_rate_bound.dart';
 
 /// Where one of a logbook service's sockets is: an absolute filesystem path.
@@ -72,16 +76,14 @@ final class RelayPath {
 /// (404, 405, 413 at the door) as well as its check's.
 ///
 /// It runs its source's translator on every delivery it records, and the
-/// entry holds the translation beside the evidence. The translator's memory
-/// is a fold over the relay's own entries as the logbook hands them back,
-/// and [run] opens the port only once that fold has caught up.
-final class RelayServer<V extends Object, S, L> {
+/// entry holds the translations beside the evidence. The translator keeps
+/// nothing between deliveries, so neither does the relay.
+final class RelayServer<V extends Object> {
   /// A relay that records each authentic delivery exactly as it arrived.
   RelayServer({
     required ChecksDeliveries<V> check,
-    required TranslatesRelayedEvents<S, L> translator,
+    required TranslatesRelayedEvents translator,
     required LogbookSocket logbook,
-    required SubscribesToOwnEntries ownEntries,
     required RelayPath path,
     required Duration budget,
     required WriteRateBound rate,
@@ -99,7 +101,6 @@ final class RelayServer<V extends Object, S, L> {
              },
          translator: translator,
          logbook: logbook,
-         ownEntries: ownEntries,
          path: path,
          budget: budget,
          rate: rate,
@@ -115,9 +116,8 @@ final class RelayServer<V extends Object, S, L> {
   /// recorded.
   RelayServer.projecting({
     required ChecksAndProjectsDeliveries<V> check,
-    required TranslatesRelayedEvents<S, L> translator,
+    required TranslatesRelayedEvents translator,
     required LogbookSocket logbook,
-    required SubscribesToOwnEntries ownEntries,
     required RelayPath path,
     required Duration budget,
     required WriteRateBound rate,
@@ -136,7 +136,6 @@ final class RelayServer<V extends Object, S, L> {
              },
          translator: translator,
          logbook: logbook,
-         ownEntries: ownEntries,
          path: path,
          budget: budget,
          rate: rate,
@@ -150,9 +149,8 @@ final class RelayServer<V extends Object, S, L> {
   RelayServer._({
     required this.check,
     required this._decide,
-    required TranslatesRelayedEvents<S, L> translator,
+    required TranslatesRelayedEvents translator,
     required this.logbook,
-    required SubscribesToOwnEntries ownEntries,
     required this.path,
     required this.budget,
     required this.rate,
@@ -162,7 +160,14 @@ final class RelayServer<V extends Object, S, L> {
     required this._now,
     required this.log,
   }) : _refusalHeaders = _distinctNames(refusalHeaders),
-       _memory = TranslatorMemory(translator, subscribe: ownEntries, log: log);
+       _translator = translator.source == check.source
+           ? translator
+           : throw ArgumentError.value(
+               translator.source,
+               'translator',
+               'translates ${translator.source} but the check is for '
+                   '${check.source}',
+             );
 
   /// [chosen] by status. A name given twice for one status is a bug in the
   /// source's bin: the raw path would send two lines and dart:io would fold
@@ -257,56 +262,26 @@ final class RelayServer<V extends Object, S, L> {
   final DateTime Function() _now;
   int _inFlight = 0;
 
-  /// The source's translator, and its memory of this relay's own entries.
-  final TranslatorMemory<S, L> _memory;
+  /// The source's translator, for the same source as [check].
+  final TranslatesRelayedEvents _translator;
 
   /// The time kept back for an answer to go out. The write's timeout leaves
   /// it, so an answer after a write fits inside the budget; an answer is
   /// never given less, so a refusal can still reach the sender.
   static const _leastToAnswer = Duration(milliseconds: 250);
 
-  /// Catches up on the relay's own entries, then binds [address] and
-  /// [port], hands the bound server to [onListening], and serves until the
-  /// server closes.
-  ///
-  /// Nothing is bound before the translator's memory has caught up, so no
-  /// request can wait on a port nobody reads. [onListening] is where a bin
-  /// says it is listening, so that line can't come early either.
-  ///
-  /// Throws [RelayMemoryBroken] when the memory can't be rebuilt: before
-  /// binding, or later, after closing the server. Its caller exits non-zero.
+  /// Serves [server] until it closes, each request on its own.
   ///
   /// An `Error` from a request is a bug, in the relay or in the source's
   /// check, and is not caught: it ends the process, and the deployment
   /// restarts it. So a check must turn any input into a [Refuse] or an
   /// `Exception` (answered 500), never an `Error`. A translator's throw is
   /// different: it is recorded as unreadable.
-  Future<void> run(
-    InternetAddress address,
-    int port, {
-    required void Function(HttpServer server) onListening,
-  }) async {
-    final caughtUp = Completer<void>();
-    final following = _memory.follow(caughtUp);
-    HttpServer? server;
-    try {
-      // [following] completes first only by throwing, or after a stop.
-      await Future.any([caughtUp.future, following]);
-      if (!caughtUp.isCompleted) return;
-      server = await HttpServer.bind(address, port);
-      onListening(server);
-      await Future.any([
-        server.forEach((req) => unawaited(_handleOne(req))),
-        following,
-      ]);
-    } finally {
-      await server?.close(force: true);
-      await _memory.stop();
-    }
-  }
+  Future<void> serve(HttpServer server) =>
+      server.forEach((req) => unawaited(handle(req)));
 
   /// Handles one request.
-  Future<void> _handleOne(HttpRequest req) async {
+  Future<void> handle(HttpRequest req) async {
     final clock = Stopwatch()..start();
     Duration left() {
       final rest = budget - clock.elapsed;
@@ -432,11 +407,9 @@ final class RelayServer<V extends Object, S, L> {
       receivedAt: _now(),
       bytes: recording.bytes,
     );
-    final (translations, learnt) = _memory.translate(event);
     final (kind, entry) = encodeRelayedDelivery(
       event,
-      translations: translations,
-      learnt: learnt,
+      translations: _translate(event),
     );
     final (outcome, why) = await _write(kind, entry, clock);
     switch (outcome) {
@@ -451,6 +424,20 @@ final class RelayServer<V extends Object, S, L> {
         // It may be in, so the room stays spent: the bound counts what
         // could be recorded, not what was confirmed.
         return _refuse(req, RefusalStatus.serviceUnavailable, why, left);
+    }
+  }
+
+  /// [event] as the translator reads it. A throw is the translator's bug, on
+  /// bytes a stranger sent: it is recorded as [Unreadable], so the source's
+  /// retry of the same bytes is decided once rather than refused for ever.
+  Translations _translate(RelayedEvent event) {
+    try {
+      return _translator.translate(event);
+    } on Object catch (e) {
+      // Catches an Error too: hostile bytes most often reach a parser's
+      // RangeError or StateError, not an Exception.
+      log('${check.source} relay: translator threw ${e.runtimeType}');
+      return Translations.one(const Unreadable());
     }
   }
 
