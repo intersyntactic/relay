@@ -16,10 +16,11 @@ analyzer:
 
 plugins:
   is_lint_rules:
-    version: ^0.1.4
+    version: ^0.1.10
     diagnostics:
       no_dynamic: true
       no_cast_from_untyped: true
+      no_int_or_double_test_on_untyped: true
       no_default_on_closed_type: true
       no_ignore_comment: true
       no_json_object_check: true
