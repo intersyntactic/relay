@@ -278,6 +278,13 @@ for its source.
    which, for each setting. Something a check fetches at run time, such as
    a key set, is the second kind: until it arrives, the relay refuses at
    the door.
+9. **The translator**, as `TranslatesRelayedEvents`, for the same source
+   as the check (the relay refuses another at construction). It keeps
+   nothing between deliveries and reports only what the platform shows in
+   this one. Received text goes through `ReceivedText`, so a lone
+   surrogate or noncharacter becomes U+FFFD rather than refusing the
+   message. Say what it does with bytes it can't read: return
+   `Unreadable`, or throw, which the relay records as `Unreadable` too.
 
 ## Storage
 

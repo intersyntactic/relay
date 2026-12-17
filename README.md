@@ -31,6 +31,7 @@ final class ExampleCheck implements ChecksDeliveries<ExampleSignature> {
       ...; // Record(response: ...) or Refuse(status, reason)
 }
 
+final env = Platform.environment;
 final relay = RelayServer(
   check: ExampleCheck(...),
   translator: ExampleTranslator(), // for the same source as the check

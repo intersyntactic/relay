@@ -309,6 +309,9 @@ final class RelayServer<V extends Object> {
     Stopwatch clock,
     Duration Function() left,
   ) async {
+    // Read once, as the request arrives: the header check's clock and the
+    // entry's receivedAt.
+    final arrived = _now();
     // wire-ok: the HTTP method, checked against the one we accept.
     if (req.method != 'POST') {
       return _refuseUnread(req, RefusalStatus.methodNotAllowed, 'method', left);
@@ -324,7 +327,7 @@ final class RelayServer<V extends Object> {
     req.headers.forEach((name, values) => headers[name] = values.join(','));
     final HeaderCheck<V> onHeaders;
     try {
-      onHeaders = check.checkHeaders(DeliveryHeaders(headers), _now());
+      onHeaders = check.checkHeaders(DeliveryHeaders(headers), arrived);
     } on Exception catch (e) {
       // Unread like every other refusal before the body: answering with
       // `close()` would wait on whatever body the sender chooses to send.
@@ -404,7 +407,7 @@ final class RelayServer<V extends Object> {
 
     final event = RelayedEvent(
       source: check.source,
-      receivedAt: _now(),
+      receivedAt: arrived,
       bytes: recording.bytes,
     );
     final (kind, entry) = _entryOf(event);
@@ -431,7 +434,9 @@ final class RelayServer<V extends Object> {
   (SenderWritableKind, Uint8List) _entryOf(RelayedEvent event) {
     try {
       return encodeRelayedDelivery(event, translations: _translate(event));
-    } on Exception catch (e) {
+    } on Object catch (e) {
+      // Catches an Error too: what is encoded is the translator's output,
+      // built from bytes a stranger sent, as in [_translate].
       log('${check.source} relay: translations not encodable ${e.runtimeType}');
       return encodeRelayedDelivery(
         event,
