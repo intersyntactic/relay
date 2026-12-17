@@ -10,7 +10,7 @@ import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
 import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
     as vocabulary
     show Unreadable;
-import 'package:is_logbook_format/is_logbook_format.dart' show Kind;
+import 'package:is_logbook_vocabulary/is_logbook_vocabulary.dart' show Kind;
 import 'package:is_relay/is_relay.dart';
 import 'package:test/test.dart';
 
@@ -91,8 +91,9 @@ final class _ProjectingCheck implements ChecksAndProjectsDeliveries<String> {
   }
 }
 
-/// A translator that translates every body as nothing to admit and throws
-/// on a body of `crash`, as a parser would on hostile bytes.
+/// A translator that translates every body as nothing to admit, throws on
+/// a body of `crash`, as a parser would on hostile bytes, and on `flood`
+/// gives more translations than the head can hold.
 final class _TestTranslator implements TranslatesRelayedEvents {
   _TestTranslator([String source = 'test'])
     : source = RelayedEventSource.parse(source)!;
@@ -101,10 +102,15 @@ final class _TestTranslator implements TranslatesRelayedEvents {
   final RelayedEventSource source;
 
   @override
-  Translations translate(RelayedEvent event) {
-    if (utf8.decode(event.bytes) == 'crash') throw RangeError('crafted input');
-    return Translations.one(const NothingToAdmit());
-  }
+  Translations translate(RelayedEvent event) =>
+      switch (utf8.decode(event.bytes)) {
+        'crash' => throw RangeError('crafted input'),
+        // More values than checked_json holds, so the head can't be encoded.
+        'flood' => Translations.of(
+          List.filled(jsonValueCountLimit + 1, const NothingToAdmit()),
+        )!,
+        _ => Translations.one(const NothingToAdmit()),
+      };
 }
 
 /// The delivery [entry] holds, failing the test when it doesn't read.
@@ -772,6 +778,21 @@ void main() {
       ]);
       expect(utf8.decode(delivery.event.bytes), 'crash');
       expect(logged, contains('test relay: translator threw RangeError'));
+    });
+
+    test('translations that cannot be encoded are recorded as unreadable '
+        'and answered 200', () async {
+      await start();
+      expect((await post('flood')).$1, 200);
+      final delivery = written(0);
+      expect(delivery.translation.translations.items, [
+        isA<vocabulary.Unreadable>(),
+      ]);
+      expect(utf8.decode(delivery.event.bytes), 'flood');
+      expect(
+        logged,
+        contains(startsWith('test relay: translations not encodable')),
+      );
     });
 
     test('one for another source is refused at construction', () async {

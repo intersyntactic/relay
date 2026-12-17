@@ -16,7 +16,7 @@ import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
         Unreadable,
         encodeRelayedDelivery;
 import 'package:is_logbook_client/is_logbook_client.dart' hide Unreadable;
-import 'package:is_logbook_format/is_logbook_format.dart'
+import 'package:is_logbook_vocabulary/is_logbook_vocabulary.dart'
     show SenderWritableKind;
 
 import 'checks_deliveries.dart';
@@ -407,10 +407,7 @@ final class RelayServer<V extends Object> {
       receivedAt: _now(),
       bytes: recording.bytes,
     );
-    final (kind, entry) = encodeRelayedDelivery(
-      event,
-      translations: _translate(event),
-    );
+    final (kind, entry) = _entryOf(event);
     final (outcome, why) = await _write(kind, entry, clock);
     switch (outcome) {
       case _Outcome.recorded:
@@ -424,6 +421,22 @@ final class RelayServer<V extends Object> {
         // It may be in, so the room stays spent: the bound counts what
         // could be recorded, not what was confirmed.
         return _refuse(req, RefusalStatus.serviceUnavailable, why, left);
+    }
+  }
+
+  /// The entry recording [event] and its translations. Translations the
+  /// vocabulary refuses to encode, such as more values than checked_json
+  /// holds, are recorded as [Unreadable] instead, so the delivery is still
+  /// recorded and answered.
+  (SenderWritableKind, Uint8List) _entryOf(RelayedEvent event) {
+    try {
+      return encodeRelayedDelivery(event, translations: _translate(event));
+    } on Exception catch (e) {
+      log('${check.source} relay: translations not encodable ${e.runtimeType}');
+      return encodeRelayedDelivery(
+        event,
+        translations: Translations.one(const Unreadable()),
+      );
     }
   }
 
