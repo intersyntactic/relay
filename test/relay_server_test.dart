@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:checked_json/checked_json.dart';
@@ -92,8 +93,9 @@ final class _ProjectingCheck implements ChecksAndProjectsDeliveries<String> {
 }
 
 /// A translator that translates every body as nothing to admit, throws on
-/// a body of `crash`, as a parser would on hostile bytes, and on `flood`
-/// gives more translations than the head can hold.
+/// a body of `crash`, as a parser would on hostile bytes, on `flood`
+/// gives more translations than the head can hold, and on `loop` never
+/// returns.
 final class _TestTranslator implements TranslatesRelayedEvents {
   _TestTranslator([String source = 'test'])
     : source = RelayedEventSource.parse(source)!;
@@ -109,8 +111,29 @@ final class _TestTranslator implements TranslatesRelayedEvents {
         'flood' => Translations.of(
           List.filled(jsonValueCountLimit + 1, const NothingToAdmit()),
         )!,
+        'loop' => _spin(),
         _ => Translations.one(const NothingToAdmit()),
       };
+
+  static Never _spin() {
+    for (var i = 0; ; i++) {}
+  }
+}
+
+/// A translator holding a port, which no isolate can be sent.
+final class _PortHoldingTranslator implements TranslatesRelayedEvents {
+  final _port = ReceivePort();
+
+  @override
+  RelayedEventSource get source => RelayedEventSource.parse('test')!;
+
+  @override
+  Translations translate(RelayedEvent event) {
+    _port.sendPort.send(null);
+    return Translations.one(const NothingToAdmit());
+  }
+
+  void close() => _port.close();
 }
 
 /// The delivery [entry] holds, failing the test when it doesn't read.
@@ -794,6 +817,51 @@ void main() {
         contains(startsWith('test relay: translations not encodable')),
       );
     });
+
+    test('one that runs past its time is killed, recorded as unreadable '
+        'and answered 200 inside the budget', () async {
+      await start();
+      final clock = Stopwatch()..start();
+      expect((await post('loop')).$1, 200);
+      expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
+      final delivery = written(0);
+      expect(delivery.translation.translations.items, [
+        isA<vocabulary.Unreadable>(),
+      ]);
+      expect(logged, contains(startsWith('test relay: translator ran past')));
+    });
+
+    test('one that runs past its time holds up no other delivery', () async {
+      await start();
+      final looping = post('loop');
+      // Let the looping delivery reach its translator first.
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final clock = Stopwatch()..start();
+      expect((await post('hello')).$1, 200);
+      expect(clock.elapsed, lessThan(const Duration(milliseconds: 500)));
+      expect((await looping).$1, 200);
+    });
+
+    test(
+      'one that cannot be sent to an isolate stops serve at start',
+      () async {
+        final logbook = await _FakeLogbook.start();
+        addTearDown(logbook.stop);
+        final translator = _PortHoldingTranslator();
+        addTearDown(translator.close);
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        final relay = RelayServer(
+          check: _TestCheck(),
+          translator: translator,
+          logbook: logbook.socket,
+          path: RelayPath.parse('/in')!,
+          budget: const Duration(seconds: 1),
+          rate: WriteRateBound(perMinute: 1, burst: 1),
+        );
+        await expectLater(relay.serve(server), throwsArgumentError);
+      },
+    );
 
     test('one for another source is refused at construction', () async {
       final logbook = await _FakeLogbook.start();
