@@ -5,8 +5,12 @@ import 'dart:typed_data';
 
 import 'package:checked_json/checked_json.dart';
 import 'package:is_content_id/is_content_id.dart' show ObjectId;
-import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart';
-import 'package:is_logbook_format/is_logbook_format.dart' show Kind;
+import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
+    hide Unreadable;
+import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
+    as vocabulary
+    show Unreadable;
+import 'package:is_logbook_vocabulary/is_logbook_vocabulary.dart' show Kind;
 import 'package:is_relay/is_relay.dart';
 import 'package:test/test.dart';
 
@@ -86,6 +90,35 @@ final class _ProjectingCheck implements ChecksAndProjectsDeliveries<String> {
     );
   }
 }
+
+/// A translator that translates every body as nothing to admit, throws on
+/// a body of `crash`, as a parser would on hostile bytes, and on `flood`
+/// gives more translations than the head can hold.
+final class _TestTranslator implements TranslatesRelayedEvents {
+  _TestTranslator([String source = 'test'])
+    : source = RelayedEventSource.parse(source)!;
+
+  @override
+  final RelayedEventSource source;
+
+  @override
+  Translations translate(RelayedEvent event) =>
+      switch (utf8.decode(event.bytes)) {
+        'crash' => throw RangeError('crafted input'),
+        // More values than checked_json holds, so the head can't be encoded.
+        'flood' => Translations.of(
+          List.filled(jsonValueCountLimit + 1, const NothingToAdmit()),
+        )!,
+        _ => Translations.one(const NothingToAdmit()),
+      };
+}
+
+/// The delivery [entry] holds, failing the test when it doesn't read.
+RelayedDelivery _read(Kind kind, Uint8List entry) =>
+    switch (RelayedDelivery.read(ObjectId.of(Uint8List(1)), kind, entry)) {
+      EntryRead(:final value) => value,
+      final other => throw StateError('entry did not read: $other'),
+    };
 
 /// How the fake logbook answers a write.
 enum _Answer { ok, duplicate, refusedKind, notYet, failed, notTip, silent }
@@ -198,38 +231,39 @@ void main() {
     started = true;
     check = _TestCheck();
     projector = _ProjectingCheck();
+    final translator = _TestTranslator();
     logbook = await _FakeLogbook.start();
     logged = [];
-    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    url = Uri.parse('http://127.0.0.1:${server.port}/in');
     final relayPath = RelayPath.parse('/in')!;
     final rate = WriteRateBound(perMinute: 1, burst: burst);
-    unawaited(
-      (projecting
-              ? RelayServer.projecting(
-                  check: projector,
-                  logbook: logbook.socket,
-                  path: relayPath,
-                  budget: budget,
-                  rate: rate,
-                  maxBodyBytes: maxBodyBytes,
-                  maxInFlight: maxInFlight,
-                  refusalHeaders: refusalHeaders,
-                  log: logged.add,
-                )
-              : RelayServer(
-                  check: check,
-                  logbook: logbook.socket,
-                  path: relayPath,
-                  budget: budget,
-                  rate: rate,
-                  maxBodyBytes: maxBodyBytes,
-                  maxInFlight: maxInFlight,
-                  refusalHeaders: refusalHeaders,
-                  log: logged.add,
-                ))
-          .serve(server),
-    );
+    final relay = projecting
+        ? RelayServer.projecting(
+            check: projector,
+            translator: translator,
+            logbook: logbook.socket,
+            path: relayPath,
+            budget: budget,
+            rate: rate,
+            maxBodyBytes: maxBodyBytes,
+            maxInFlight: maxInFlight,
+            refusalHeaders: refusalHeaders,
+            log: logged.add,
+          )
+        : RelayServer(
+            check: check,
+            translator: translator,
+            logbook: logbook.socket,
+            path: relayPath,
+            budget: budget,
+            rate: rate,
+            maxBodyBytes: maxBodyBytes,
+            maxInFlight: maxInFlight,
+            refusalHeaders: refusalHeaders,
+            log: logged.add,
+          );
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    url = Uri.parse('http://127.0.0.1:${server.port}/in');
+    unawaited(relay.serve(server));
   }
 
   tearDown(() async {
@@ -316,8 +350,8 @@ void main() {
         expect(jsonDecode(body), {'ok': 'good'});
         final (kind, entry) = _FakeLogbook.parse(logbook.requests.single);
         expect(kind.name, 'test-event');
-        final event = RelayedEvent.read(ObjectId.of(Uint8List(1)), kind, entry);
-        expect(utf8.decode(event!.bytes), 'hello');
+        final delivery = _read(kind, entry);
+        expect(utf8.decode(delivery.event.bytes), 'hello');
       },
     );
 
@@ -572,6 +606,7 @@ void main() {
       expect(
         () => RelayServer(
           check: _TestCheck(),
+          translator: _TestTranslator(),
           logbook: LogbookSocket.parse('/x')!,
           path: RelayPath.parse('/in')!,
           budget: const Duration(seconds: 1),
@@ -657,8 +692,8 @@ void main() {
       expect(jsonDecode(body), {'ok': 'good'});
       final (kind, entry) = _FakeLogbook.parse(logbook.requests.single);
       expect(kind.name, 'test-event');
-      final event = RelayedEvent.read(ObjectId.of(Uint8List(1)), kind, entry);
-      expect(jsonDecode(utf8.decode(event!.bytes)), {
+      final delivery = _read(kind, entry);
+      expect(jsonDecode(utf8.decode(delivery.event.bytes)), {
         'projection': 1,
         'text': 'hi',
       });
@@ -668,10 +703,9 @@ void main() {
       await post(withToken);
       final request = logbook.requests.single;
       final (kind, entry) = _FakeLogbook.parse(request);
-      final event = RelayedEvent.read(ObjectId.of(Uint8List(1)), kind, entry);
-      // The entry holds the recorded bytes base64-encoded, so a search of the
-      // request as sent can't see them: decode first.
-      expect(utf8.decode(event!.bytes), isNot(contains('SECRET')));
+      final delivery = _read(kind, entry);
+      expect(utf8.decode(delivery.event.bytes), isNot(contains('SECRET')));
+      expect(utf8.decode(request), isNot(contains('SECRET')));
     });
 
     test('a projection checked_json refuses to build is a 500, nothing '
@@ -719,5 +753,60 @@ void main() {
     logbook.hold!.complete();
     expect((await first).$1, 200);
     expect((await post('third')).$1, 200);
+  });
+  group('the translator', () {
+    /// The recorded delivery of the [n]th write.
+    RelayedDelivery written(int n) {
+      final (kind, body) = _FakeLogbook.parse(logbook.requests[n]);
+      return _read(kind, body);
+    }
+
+    test('its translation is recorded beside the evidence', () async {
+      await start();
+      expect((await post('hello')).$1, 200);
+      final delivery = written(0);
+      expect(delivery.translation.translations.items, [isA<NothingToAdmit>()]);
+      expect(utf8.decode(delivery.event.bytes), 'hello');
+    });
+
+    test('a throw is recorded as unreadable and answered 200', () async {
+      await start();
+      expect((await post('crash')).$1, 200);
+      final delivery = written(0);
+      expect(delivery.translation.translations.items, [
+        isA<vocabulary.Unreadable>(),
+      ]);
+      expect(utf8.decode(delivery.event.bytes), 'crash');
+      expect(logged, contains('test relay: translator threw RangeError'));
+    });
+
+    test('translations that cannot be encoded are recorded as unreadable '
+        'and answered 200', () async {
+      await start();
+      expect((await post('flood')).$1, 200);
+      final delivery = written(0);
+      expect(delivery.translation.translations.items, [
+        isA<vocabulary.Unreadable>(),
+      ]);
+      expect(utf8.decode(delivery.event.bytes), 'flood');
+      expect(
+        logged,
+        contains(startsWith('test relay: translations not encodable')),
+      );
+    });
+
+    test('one for another source is refused at construction', () async {
+      final logbook = await _FakeLogbook.start();
+      addTearDown(logbook.stop);
+      RelayServer<String> build() => RelayServer(
+        check: _TestCheck(),
+        translator: _TestTranslator('other'),
+        logbook: logbook.socket,
+        path: RelayPath.parse('/in')!,
+        budget: const Duration(seconds: 1),
+        rate: WriteRateBound(perMinute: 1, burst: 1),
+      );
+      expect(build, throwsArgumentError);
+    });
   });
 }

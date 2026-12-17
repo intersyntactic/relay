@@ -2,7 +2,8 @@
 
 What every Intersyntactic relay shares. A relay is the public entry point for
 one outside source. It takes a delivery, checks it with the source's check,
-records it in the logbook, and only then answers. The logbook is its only way
+translates it with the source's translator, records the evidence and its
+translation as one logbook entry, and only then answers. The logbook is its only way
 out: downstream reads the logbook.
 
 is_relay names no source. Each relay package's README says how its source
@@ -13,7 +14,8 @@ records the three design reviews it went through.
 
 ## A relay
 
-A source supplies its check, and is_relay does the rest:
+A source supplies its check and its translator (is_relayed_event_vocabulary's
+`TranslatesRelayedEvents`), and is_relay does the rest:
 
 ```dart
 final class ExampleCheck implements ChecksDeliveries<ExampleSignature> {
@@ -29,14 +31,18 @@ final class ExampleCheck implements ChecksDeliveries<ExampleSignature> {
       ...; // Record(response: ...) or Refuse(status, reason)
 }
 
-final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 8090);
-await RelayServer(
+final env = Platform.environment;
+final relay = RelayServer(
   check: ExampleCheck(...),
-  logbook: LogbookSocket.parse('/run/logbook/write.sock')!,
+  translator: ExampleTranslator(), // for the same source as the check
+  logbook: LogbookSocket.parse(env['LOGBOOK_SOCKET'] ?? '')!,
   path: RelayPath.parse('/example/events')!,
   budget: const Duration(milliseconds: 2500), // inside the source's deadline
   rate: WriteRateBound(perMinute: 600, burst: 60),
-).serve(server);
+);
+final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 8090);
+print('example relay on ${server.port}');
+await relay.serve(server);
 ```
 
 `RelayServer`:
@@ -48,8 +54,15 @@ await RelayServer(
 - **Checks it.** The check sees a view it can't write to, so for a raw
   source the bytes recorded are the bytes checked.
 - **Takes room** from the source's write-rate bound.
-- **Writes the delivery** as `<source>-event` via is_relayed_event_vocabulary's
-  `encodeRelayedEvent`, with the budget that remains as the write's timeout.
+- **Translates it.** The translator keeps nothing between deliveries. One
+  that throws (hostile bytes often reach a parser's `RangeError`) is
+  recorded as `unreadable`, and answered like any
+  recorded delivery: a 5xx would have the source retry the same bytes, which
+  would never be recorded.
+- **Writes the delivery** as `<source>-event`: one entry holding the
+  translations and the evidence, via
+  is_relayed_event_vocabulary's `encodeRelayedDelivery`, with the budget that
+  remains as the write's timeout.
 - **Answers 2xx** only on `Written` or `AlreadyRecorded`. Every other answer
   is a refusal, so the source can send the delivery again.
 
@@ -80,12 +93,15 @@ check throws and is answered 500. A projection or response nested more than
 A check turns any input into a `Refuse` or, at worst, an `Exception`
 (answered 500). It never throws an `Error`: an `Error` is a bug, and
 `serve` doesn't catch it, so the process ends and the deployment restarts
-it.
+it. A translator is the exception: see above.
 
 It keeps no record of what it has seen. The docking station decides each
 `EventKey` once, so a duplicate costs only a logbook entry.
 
 ## Deploy
+
+The relay's user needs one sender-table line: it writes `<source>-event`.
+It reads nothing from the logbook.
 
 Run it on loopback behind a TLS proxy. The proxy must log no `Authorization`
 header and no request body, and must bound header reads and connections:

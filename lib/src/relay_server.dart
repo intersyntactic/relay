@@ -1,5 +1,5 @@
 /// The HTTP front every relay shares: refuse at the door, read the body,
-/// check it, record it in the logbook, and only then answer.
+/// check it, translate it, record it in the logbook, and only then answer.
 library;
 
 import 'dart:async';
@@ -9,14 +9,21 @@ import 'dart:typed_data';
 
 import 'package:checked_json/checked_json.dart';
 import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
-    show encodeRelayedEvent;
-import 'package:is_logbook_client/is_logbook_client.dart';
+    show
+        RelayedEvent,
+        TranslatesRelayedEvents,
+        Translations,
+        Unreadable,
+        encodeRelayedDelivery;
+import 'package:is_logbook_client/is_logbook_client.dart' hide Unreadable;
+import 'package:is_logbook_vocabulary/is_logbook_vocabulary.dart'
+    show SenderWritableKind;
 
 import 'checks_deliveries.dart';
 import 'refusal_headers.dart';
 import 'write_rate_bound.dart';
 
-/// Where a logbook service's write socket is: an absolute filesystem path.
+/// Where one of a logbook service's sockets is: an absolute filesystem path.
 final class LogbookSocket {
   const LogbookSocket._(this.path);
 
@@ -67,10 +74,15 @@ final class RelayPath {
 /// pass `refusalHeaders` to add headers, such as one telling it not to
 /// retry, to every refusal with a final status it chooses: the relay's own
 /// (404, 405, 413 at the door) as well as its check's.
+///
+/// It runs its source's translator on every delivery it records, and the
+/// entry holds the translations beside the evidence. The translator keeps
+/// nothing between deliveries, so neither does the relay.
 final class RelayServer<V extends Object> {
   /// A relay that records each authentic delivery exactly as it arrived.
   RelayServer({
     required ChecksDeliveries<V> check,
+    required TranslatesRelayedEvents translator,
     required LogbookSocket logbook,
     required RelayPath path,
     required Duration budget,
@@ -87,6 +99,7 @@ final class RelayServer<V extends Object> {
                Record(:final response) => _recording(body, response),
                final Refuse refusal => _Refusing(refusal),
              },
+         translator: translator,
          logbook: logbook,
          path: path,
          budget: budget,
@@ -103,6 +116,7 @@ final class RelayServer<V extends Object> {
   /// recorded.
   RelayServer.projecting({
     required ChecksAndProjectsDeliveries<V> check,
+    required TranslatesRelayedEvents translator,
     required LogbookSocket logbook,
     required RelayPath path,
     required Duration budget,
@@ -120,6 +134,7 @@ final class RelayServer<V extends Object> {
                  _recording(_encode(projection), response),
                final Refuse refusal => _Refusing(refusal),
              },
+         translator: translator,
          logbook: logbook,
          path: path,
          budget: budget,
@@ -134,6 +149,7 @@ final class RelayServer<V extends Object> {
   RelayServer._({
     required this.check,
     required this._decide,
+    required TranslatesRelayedEvents translator,
     required this.logbook,
     required this.path,
     required this.budget,
@@ -143,7 +159,15 @@ final class RelayServer<V extends Object> {
     required Map<FinalRefusalStatus, List<ResponseHeader>> refusalHeaders,
     required this._now,
     required this.log,
-  }) : _refusalHeaders = _distinctNames(refusalHeaders);
+  }) : _refusalHeaders = _distinctNames(refusalHeaders),
+       _translator = translator.source == check.source
+           ? translator
+           : throw ArgumentError.value(
+               translator.source,
+               'translator',
+               'translates ${translator.source} but the check is for '
+                   '${check.source}',
+             );
 
   /// [chosen] by status. A name given twice for one status is a bug in the
   /// source's bin: the raw path would send two lines and dart:io would fold
@@ -238,6 +262,9 @@ final class RelayServer<V extends Object> {
   final DateTime Function() _now;
   int _inFlight = 0;
 
+  /// The source's translator, for the same source as [check].
+  final TranslatesRelayedEvents _translator;
+
   /// The time kept back for an answer to go out. The write's timeout leaves
   /// it, so an answer after a write fits inside the budget; an answer is
   /// never given less, so a refusal can still reach the sender.
@@ -248,7 +275,8 @@ final class RelayServer<V extends Object> {
   /// An `Error` from a request is a bug, in the relay or in the source's
   /// check, and is not caught: it ends the process, and the deployment
   /// restarts it. So a check must turn any input into a [Refuse] or an
-  /// `Exception` (answered 500), never an `Error`.
+  /// `Exception` (answered 500), never an `Error`. A translator's throw is
+  /// different: it is recorded as unreadable.
   Future<void> serve(HttpServer server) =>
       server.forEach((req) => unawaited(handle(req)));
 
@@ -281,6 +309,9 @@ final class RelayServer<V extends Object> {
     Stopwatch clock,
     Duration Function() left,
   ) async {
+    // Read once, as the request arrives: the header check's clock and the
+    // entry's receivedAt.
+    final arrived = _now();
     // wire-ok: the HTTP method, checked against the one we accept.
     if (req.method != 'POST') {
       return _refuseUnread(req, RefusalStatus.methodNotAllowed, 'method', left);
@@ -296,7 +327,7 @@ final class RelayServer<V extends Object> {
     req.headers.forEach((name, values) => headers[name] = values.join(','));
     final HeaderCheck<V> onHeaders;
     try {
-      onHeaders = check.checkHeaders(DeliveryHeaders(headers), _now());
+      onHeaders = check.checkHeaders(DeliveryHeaders(headers), arrived);
     } on Exception catch (e) {
       // Unread like every other refusal before the body: answering with
       // `close()` would wait on whatever body the sender chooses to send.
@@ -374,7 +405,13 @@ final class RelayServer<V extends Object> {
       return _refuse(req, RefusalStatus.tooManyRequests, 'rate bound', left);
     }
 
-    final (outcome, why) = await _write(recording.bytes, clock);
+    final event = RelayedEvent(
+      source: check.source,
+      receivedAt: arrived,
+      bytes: recording.bytes,
+    );
+    final (kind, entry) = _entryOf(event);
+    final (outcome, why) = await _write(kind, entry, clock);
     switch (outcome) {
       case _Outcome.recorded:
         return _send(req, 200, why, left, response: recording.response);
@@ -390,18 +427,49 @@ final class RelayServer<V extends Object> {
     }
   }
 
-  /// Writes [bytes] in what remains of the budget by [clock], keeping back
-  /// the time an answer needs, and says what became of it.
+  /// The entry recording [event] and its translations. Translations the
+  /// vocabulary refuses to encode, such as more values than checked_json
+  /// holds, are recorded as [Unreadable] instead, so the delivery is still
+  /// recorded and answered.
+  (SenderWritableKind, Uint8List) _entryOf(RelayedEvent event) {
+    try {
+      return encodeRelayedDelivery(event, translations: _translate(event));
+    } on Object catch (e) {
+      // Catches an Error too: what is encoded is the translator's output,
+      // built from bytes a stranger sent, as in [_translate].
+      log('${check.source} relay: translations not encodable ${e.runtimeType}');
+      return encodeRelayedDelivery(
+        event,
+        translations: Translations.one(const Unreadable()),
+      );
+    }
+  }
+
+  /// [event] as the translator reads it. A throw is the translator's bug, on
+  /// bytes a stranger sent: it is recorded as [Unreadable], so the source's
+  /// retry of the same bytes is decided once rather than refused for ever.
+  Translations _translate(RelayedEvent event) {
+    try {
+      return _translator.translate(event);
+    } on Object catch (e) {
+      // Catches an Error too: hostile bytes most often reach a parser's
+      // RangeError or StateError, not an Exception.
+      log('${check.source} relay: translator threw ${e.runtimeType}');
+      return Translations.one(const Unreadable());
+    }
+  }
+
+  /// Writes [entry] as [kind] in what remains of the budget by [clock],
+  /// keeping back the time an answer needs, and says what became of it.
   ///
   /// The relay's own `LogbookWriter`, whose timeout is that remainder: it
   /// destroys its socket when that runs out, so the write ends inside the
   /// budget and nothing waits on it after.
-  Future<(_Outcome, String)> _write(Uint8List bytes, Stopwatch clock) async {
-    final (kind, entry) = encodeRelayedEvent(
-      check.source,
-      at: _now().toUtc(),
-      bytes: bytes,
-    );
+  Future<(_Outcome, String)> _write(
+    SenderWritableKind kind,
+    Uint8List entry,
+    Stopwatch clock,
+  ) async {
     final remaining = budget - clock.elapsed - _leastToAnswer;
     if (remaining <= Duration.zero) {
       return (_Outcome.absent, 'budget spent before write');

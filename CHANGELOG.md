@@ -1,3 +1,12 @@
+## 0.22.0
+
+- **The relay runs its source's translator** (https://github.com/intersyntactic/docking_station/blob/main/doc/translators-in-relays-station.md). `RelayServer` and `RelayServer.projecting` take a `translator`, is_relayed_event_vocabulary's `TranslatesRelayedEvents`, which keeps nothing between deliveries. Each delivery becomes one entry, a head line holding `receivedAt` and the translations followed by the evidence, as the vocabulary's `encodeRelayedDelivery` writes it. It replaces the `{"at","bytes"}` entry.
+- A translator that throws, `Error` included, is recorded as unreadable and answered 200.
+- Translations the vocabulary can't encode (more values than checked_json holds, or an object a translator built outside `ReceivedText` with a lone surrogate or noncharacter) are recorded as unreadable, with the evidence, and answered 200. Before, the request went unanswered.
+- A translator for a different source than the check's is refused at construction with an `ArgumentError`.
+- `serve(server)` and `handle(req)` are unchanged, and the relay still reads nothing from the logbook: its user needs only the line that lets it write `<source>-event`.
+- Requires is_relayed_event_vocabulary ^0.11.0 (was ^0.7.0), is_logbook_client ^0.16.0 (was ^0.13.0) and checked_json ^0.7.5 (was ^0.6.0), and depends directly on is_logbook_vocabulary ^0.11.0 for `SenderWritableKind`. is_content_id is a dev dependency only.
+
 ## 0.21.1
 
 - A write the logbook refuses for good (`WriteRefusal.retryLater` false, such as `kind ... for user ...` or `kind-may-not-be-root`) now logs that every retry will be refused until the relay's user or the logbook's sender table changes. Still answered 503 with the rate room given back: the refusal comes from the relay's setup or the logbook's, never from what the source sent, so a retry is what records the delivery once the setup is fixed.
