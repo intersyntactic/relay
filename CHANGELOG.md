@@ -1,3 +1,7 @@
+## 0.23.0
+
+- Requires is_relayed_event_vocabulary ^0.12.0 (was ^0.11.0), for r4's move from sign-in to account. The entry's head is now format 3, and format 2 is refused. A relay moves with it, since the vocabulary's types are in this package's API: its translator builds `ModelAndAccount` where it built `ModelAndSignIn`. is_relay's own code is unchanged.
+
 ## 0.22.0
 
 - **The relay runs its source's translator** (https://github.com/intersyntactic/docking_station/blob/main/doc/translators-in-relays-station.md). `RelayServer` and `RelayServer.projecting` take a `translator`, is_relayed_event_vocabulary's `TranslatesRelayedEvents`, which keeps nothing between deliveries. Each delivery becomes one entry, a head line holding `receivedAt` and the translations followed by the evidence, as the vocabulary's `encodeRelayedDelivery` writes it. It replaces the `{"at","bytes"}` entry.
