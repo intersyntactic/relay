@@ -1,3 +1,11 @@
+## 0.24.0
+
+- **A translator's time is bounded.** Each delivery is translated and encoded in an isolate of its own, given half of the budget left after the answer's reserve. Past that the isolate is killed and the delivery is recorded as unreadable and answered 200. Before, a translator that looped stopped the relay, and one that spent the write's time had every retry refused with a 503.
+- A slow translation no longer holds up other requests in flight.
+- If no budget remains to translate, the relay answers 503 and gives the rate room back.
+- `serve` sends the translator to an isolate before the first request, and fails if it can't (one holding a port, socket or native resource). A translator was already required to keep nothing between deliveries; it must now also be sendable.
+- A translator that runs out of memory still ends the process: its isolate shares the relay's heap.
+
 ## 0.23.0
 
 - Requires is_relayed_event_vocabulary ^0.12.0 (was ^0.11.0), for r4's move from sign-in to account. The entry's head is now format 3, and format 2 is refused. A relay moves with it, since the vocabulary's types are in this package's API: its translator builds `ModelAndAccount` where it built `ModelAndSignIn`. is_relay's own code is unchanged.

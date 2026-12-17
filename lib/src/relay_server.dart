@@ -5,6 +5,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:checked_json/checked_json.dart';
@@ -277,8 +278,14 @@ final class RelayServer<V extends Object> {
   /// restarts it. So a check must turn any input into a [Refuse] or an
   /// `Exception` (answered 500), never an `Error`. A translator's throw is
   /// different: it is recorded as unreadable.
-  Future<void> serve(HttpServer server) =>
-      server.forEach((req) => unawaited(handle(req)));
+  ///
+  /// Before the first request it sends the translator to an isolate once,
+  /// so one holding something an isolate can't take (a port, a socket)
+  /// fails here, at start, rather than on a delivery.
+  Future<void> serve(HttpServer server) async {
+    await Isolate.run(() => _translator.source);
+    await server.forEach((req) => unawaited(handle(req)));
+  }
 
   /// Handles one request.
   Future<void> handle(HttpRequest req) async {
@@ -410,7 +417,18 @@ final class RelayServer<V extends Object> {
       receivedAt: arrived,
       bytes: recording.bytes,
     );
-    final (kind, entry) = _entryOf(event);
+    final unspent = budget - clock.elapsed - _leastToAnswer;
+    if (unspent <= Duration.zero) {
+      rate.giveBack();
+      return _refuse(
+        req,
+        RefusalStatus.serviceUnavailable,
+        'budget spent before translate',
+        left,
+      );
+    }
+    // Half of what remains, so the write keeps the other half.
+    final (kind, entry) = await _entryOf(event, unspent ~/ 2);
     final (outcome, why) = await _write(kind, entry, clock);
     switch (outcome) {
       case _Outcome.recorded:
@@ -427,36 +445,81 @@ final class RelayServer<V extends Object> {
     }
   }
 
-  /// The entry recording [event] and its translations. Translations the
-  /// vocabulary refuses to encode, such as more values than checked_json
-  /// holds, are recorded as [Unreadable] instead, so the delivery is still
-  /// recorded and answered.
-  (SenderWritableKind, Uint8List) _entryOf(RelayedEvent event) {
-    try {
-      return encodeRelayedDelivery(event, translations: _translate(event));
-    } on Object catch (e) {
-      // Catches an Error too: what is encoded is the translator's output,
-      // built from bytes a stranger sent, as in [_translate].
-      log('${check.source} relay: translations not encodable ${e.runtimeType}');
-      return encodeRelayedDelivery(
-        event,
-        translations: Translations.one(const Unreadable()),
-      );
+  /// The entry recording [event] and its translations, translated and
+  /// encoded in an isolate of its own that is killed if it runs past
+  /// [within]. Translations that don't arrive in time, that the translator
+  /// throws on, or that the vocabulary refuses to encode are recorded as
+  /// [Unreadable] instead, so the delivery is still recorded and answered,
+  /// and the source's retry of the same bytes is decided once rather than
+  /// refused for ever.
+  ///
+  /// The isolate shares this one's heap, so a translator that runs out of
+  /// memory still ends the process; only its time is bounded.
+  Future<(SenderWritableKind, Uint8List)> _entryOf(
+    RelayedEvent event,
+    Duration within,
+  ) async {
+    final clock = Stopwatch()..start();
+    final port = ReceivePort();
+    // An exit or an uncaught error arrives on the same port, so a dead
+    // isolate ends the wait as a reply would.
+    final isolate = await Isolate.spawn(
+      _translateIn,
+      (port.sendPort, _translator, event),
+      onExit: port.sendPort,
+      onError: port.sendPort,
+      debugName: '${check.source} translator',
+    );
+    final reply = await port.first.timeout(
+      within - clock.elapsed,
+      onTimeout: () => const _RanPast(),
+    );
+    switch (reply) {
+      case (final SenderWritableKind kind, final Uint8List entry):
+        return (kind, entry);
+      case _Failed(:final why):
+        log('${check.source} relay: $why');
+      case _RanPast():
+        isolate.kill(priority: Isolate.immediate);
+        log(
+          '${check.source} relay: translator ran past '
+          '${within.inMilliseconds}ms',
+        );
+      case _:
+        log('${check.source} relay: translator isolate ended without a reply');
     }
+    return encodeRelayedDelivery(
+      event,
+      translations: Translations.one(const Unreadable()),
+    );
   }
 
-  /// [event] as the translator reads it. A throw is the translator's bug, on
-  /// bytes a stranger sent: it is recorded as [Unreadable], so the source's
-  /// retry of the same bytes is decided once rather than refused for ever.
-  Translations _translate(RelayedEvent event) {
+  /// Runs in the translator's isolate: [job]'s event translated and
+  /// encoded, or a [_Failed], sent back as the isolate exits.
+  static void _translateIn(
+    (SendPort, TranslatesRelayedEvents, RelayedEvent) job,
+  ) {
+    final (reply, translator, event) = job;
+    final Translations translations;
     try {
-      return _translator.translate(event);
+      translations = translator.translate(event);
     } on Object catch (e) {
       // Catches an Error too: hostile bytes most often reach a parser's
       // RangeError or StateError, not an Exception.
-      log('${check.source} relay: translator threw ${e.runtimeType}');
-      return Translations.one(const Unreadable());
+      Isolate.exit(reply, _Failed('translator threw ${e.runtimeType}'));
     }
+    final (SenderWritableKind, Uint8List) entry;
+    try {
+      entry = encodeRelayedDelivery(event, translations: translations);
+    } on Object catch (e) {
+      // Catches an Error too: what is encoded is the translator's output,
+      // built from bytes a stranger sent.
+      Isolate.exit(
+        reply,
+        _Failed('translations not encodable ${e.runtimeType}'),
+      );
+    }
+    Isolate.exit(reply, entry);
   }
 
   /// Writes [entry] as [kind] in what remains of the budget by [clock],
@@ -675,6 +738,18 @@ final class _TooDeep extends _Decided {
 final class _Refusing extends _Decided {
   const _Refusing(this.refusal);
   final Refuse refusal;
+}
+
+/// The translator's isolate failed, and [why] says how: a type, never what
+/// the translator was reading.
+final class _Failed {
+  const _Failed(this.why);
+  final String why;
+}
+
+/// The translator's isolate ran past its time.
+final class _RanPast {
+  const _RanPast();
 }
 
 /// What became of a write.

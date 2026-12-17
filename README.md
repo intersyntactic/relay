@@ -58,7 +58,10 @@ await relay.serve(server);
   that throws (hostile bytes often reach a parser's `RangeError`) is
   recorded as `unreadable`, and answered like any
   recorded delivery: a 5xx would have the source retry the same bytes, which
-  would never be recorded.
+  would never be recorded. It runs in an isolate of its own, killed if it
+  passes half of the time left, and that too is recorded as `unreadable`.
+  So the translator must be sendable to an isolate: `serve` refuses to
+  start with one that holds a port or socket.
 - **Writes the delivery** as `<source>-event`: one entry holding the
   translations and the evidence, via
   is_relayed_event_vocabulary's `encodeRelayedDelivery`, with the budget that
