@@ -25,10 +25,27 @@ https://github.com/intersyntactic/docking_station/blob/main/doc/translators-in-r
 
 **A throw is recorded, not refused.** It is caught, `Error` included, and
 the delivery is recorded as `unreadable`. A 5xx would have the source retry the same bytes, which
-would never be recorded. **A loop or a memory blow-up is a known limit:**
-the relay dies, the source retries after the restart, and it dies again. A
-time limit is possible later (translate in an isolate killed before the
-budget ends); a memory limit isn't, since Dart has no per-isolate heap cap.
+would never be recorded.
+
+**So is a loop.** Each delivery is translated and encoded in an isolate of
+its own, given half of the budget that remains after the answer's reserve,
+so the write keeps the other half. Past that, the isolate is killed and the
+delivery is recorded as `unreadable`. Without the limit, a translator that
+looped would stop the relay, and one that was slow but finished could
+spend the write's time, so the relay would answer 503 and the source
+would retry the same bytes for ever. With less than 50ms left for the
+translator, which a slow body can leave, the relay answers 503 instead,
+so the retry gets a whole budget; a budget too short to ever leave 50ms
+(`RelayServer.leastBudget`, 350ms) is refused at construction. The cost: a translator that is only
+slow under load can have an honest delivery recorded as `unreadable`.
+Running in its own isolate also means a slow translation holds up no
+other request. A translator must be sendable to an isolate (no ports,
+sockets or native resources); `serve` checks this before the first
+request.
+
+**A memory blow-up is a known limit:** the relay dies, the source retries
+after the restart, and it dies again. The translator's isolate shares the
+relay's heap, and Dart has no per-isolate heap cap.
 
 **The translator keeps nothing between deliveries.** It reads one
 delivery's bytes and says what the platform shows in them, never a

@@ -5,6 +5,7 @@ library;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:checked_json/checked_json.dart';
@@ -167,7 +168,20 @@ final class RelayServer<V extends Object> {
                'translator',
                'translates ${translator.source} but the check is for '
                    '${check.source}',
-             );
+             ) {
+    if (budget < leastBudget) {
+      throw ArgumentError.value(
+        budget,
+        'budget',
+        'leaves no time to translate: the least is $leastBudget',
+      );
+    }
+  }
+
+  /// The shortest [budget] a relay takes: the 250ms kept back to answer and
+  /// the 50ms least a translator is given, twice over, since the write keeps
+  /// as much as the translator gets. With less, every delivery is refused.
+  static const leastBudget = Duration(milliseconds: 350);
 
   /// [chosen] by status. A name given twice for one status is a bug in the
   /// source's bin: the raw path would send two lines and dart:io would fold
@@ -270,6 +284,11 @@ final class RelayServer<V extends Object> {
   /// never given less, so a refusal can still reach the sender.
   static const _leastToAnswer = Duration(milliseconds: 250);
 
+  /// The least time a translator is given. With less left, the delivery is
+  /// answered 503 for the source to retry with a whole budget, rather than
+  /// recorded as unreadable for good because a slow body left a sliver.
+  static const _leastToTranslate = Duration(milliseconds: 50);
+
   /// Serves [server] until it closes, each request on its own.
   ///
   /// An `Error` from a request is a bug, in the relay or in the source's
@@ -277,8 +296,19 @@ final class RelayServer<V extends Object> {
   /// restarts it. So a check must turn any input into a [Refuse] or an
   /// `Exception` (answered 500), never an `Error`. A translator's throw is
   /// different: it is recorded as unreadable.
-  Future<void> serve(HttpServer server) =>
-      server.forEach((req) => unawaited(handle(req)));
+  ///
+  /// Before the first request it sends the translator to an isolate once,
+  /// so one holding something an isolate can't take (a port, a socket)
+  /// fails here, at start, rather than on a delivery.
+  Future<void> serve(HttpServer server) async {
+    await _sendToIsolate(_translator);
+    await server.forEach((req) => unawaited(handle(req)));
+  }
+
+  /// Sends [translator], and nothing else, to an isolate and back. Static, so
+  /// the closure's context can't hold `this` and send the whole server.
+  static Future<void> _sendToIsolate(TranslatesRelayedEvents translator) =>
+      Isolate.run(() => translator.source);
 
   /// Handles one request.
   Future<void> handle(HttpRequest req) async {
@@ -410,7 +440,29 @@ final class RelayServer<V extends Object> {
       receivedAt: arrived,
       bytes: recording.bytes,
     );
-    final (kind, entry) = _entryOf(event);
+    // Half of what remains, so the write keeps the other half.
+    final within = (budget - clock.elapsed - _leastToAnswer) ~/ 2;
+    if (within < _leastToTranslate) {
+      rate.giveBack();
+      return _refuse(
+        req,
+        RefusalStatus.serviceUnavailable,
+        'budget spent before translate',
+        left,
+      );
+    }
+    final entryOf = await _entryOf(event, within);
+    if (entryOf == null) {
+      // Nothing was translated, so the retry may be: give the room back.
+      rate.giveBack();
+      return _refuse(
+        req,
+        RefusalStatus.serviceUnavailable,
+        'translator not started',
+        left,
+      );
+    }
+    final (kind, entry) = entryOf;
     final (outcome, why) = await _write(kind, entry, clock);
     switch (outcome) {
       case _Outcome.recorded:
@@ -427,36 +479,94 @@ final class RelayServer<V extends Object> {
     }
   }
 
-  /// The entry recording [event] and its translations. Translations the
-  /// vocabulary refuses to encode, such as more values than checked_json
-  /// holds, are recorded as [Unreadable] instead, so the delivery is still
-  /// recorded and answered.
-  (SenderWritableKind, Uint8List) _entryOf(RelayedEvent event) {
+  /// The entry recording [event] and its translations, translated and
+  /// encoded in an isolate of its own that is killed if it runs past
+  /// [within], or null when that isolate couldn't be started. Translations
+  /// that don't arrive in time, that the translator throws on, or that the
+  /// vocabulary refuses to encode are recorded as [Unreadable] instead, so
+  /// the delivery is still recorded and answered, and the source's retry of
+  /// the same bytes is decided once rather than refused for ever.
+  ///
+  /// The isolate shares this one's heap, so a translator that runs out of
+  /// memory still ends the process; only its time is bounded.
+  Future<(SenderWritableKind, Uint8List)?> _entryOf(
+    RelayedEvent event,
+    Duration within,
+  ) async {
+    final clock = Stopwatch()..start();
+    final port = ReceivePort();
+    final Isolate isolate;
     try {
-      return encodeRelayedDelivery(event, translations: _translate(event));
-    } on Object catch (e) {
-      // Catches an Error too: what is encoded is the translator's output,
-      // built from bytes a stranger sent, as in [_translate].
-      log('${check.source} relay: translations not encodable ${e.runtimeType}');
-      return encodeRelayedDelivery(
-        event,
-        translations: Translations.one(const Unreadable()),
+      // An exit or an uncaught error arrives on the same port, so a dead
+      // isolate ends the wait as a reply would.
+      isolate = await Isolate.spawn(
+        _translateIn,
+        (port.sendPort, _translator, event),
+        onExit: port.sendPort,
+        onError: port.sendPort,
+        debugName: '${check.source} translator',
       );
+    } on Object catch (e) {
+      // Catches an Error too: a translator that can't be sent throws an
+      // ArgumentError when [handle] is driven without [serve]'s check.
+      port.close();
+      log('${check.source} relay: translator not started ${e.runtimeType}');
+      return null;
     }
+    final _Reply reply = switch (await port.first.timeout(
+      within - clock.elapsed,
+      onTimeout: () => const _RanPast(),
+    )) {
+      final _Reply r => r,
+      // null from onExit, or onError's [error, stack].
+      _ => const _EndedSilent(),
+    };
+    switch (reply) {
+      case _Translated(:final kind, :final entry):
+        return (kind, entry);
+      case _TranslatorThrew(:final error):
+        log('${check.source} relay: translator threw $error');
+      case _NotEncodable(:final error):
+        log('${check.source} relay: translations not encodable $error');
+      case _RanPast():
+        isolate.kill(priority: Isolate.immediate);
+        log(
+          '${check.source} relay: translator ran past '
+          '${within.inMilliseconds}ms',
+        );
+      case _EndedSilent():
+        log('${check.source} relay: translator isolate ended without a reply');
+    }
+    return encodeRelayedDelivery(
+      event,
+      translations: Translations.one(const Unreadable()),
+    );
   }
 
-  /// [event] as the translator reads it. A throw is the translator's bug, on
-  /// bytes a stranger sent: it is recorded as [Unreadable], so the source's
-  /// retry of the same bytes is decided once rather than refused for ever.
-  Translations _translate(RelayedEvent event) {
+  /// Runs in the translator's isolate: [job]'s event translated and
+  /// encoded, or how that failed, sent back as the isolate exits.
+  static void _translateIn(
+    (SendPort, TranslatesRelayedEvents, RelayedEvent) job,
+  ) {
+    final (reply, translator, event) = job;
+    final Translations translations;
     try {
-      return _translator.translate(event);
+      translations = translator.translate(event);
     } on Object catch (e) {
       // Catches an Error too: hostile bytes most often reach a parser's
       // RangeError or StateError, not an Exception.
-      log('${check.source} relay: translator threw ${e.runtimeType}');
-      return Translations.one(const Unreadable());
+      Isolate.exit(reply, _TranslatorThrew(e.runtimeType));
     }
+    final (SenderWritableKind, Uint8List) entry;
+    try {
+      entry = encodeRelayedDelivery(event, translations: translations);
+    } on Object catch (e) {
+      // Catches an Error too: what is encoded is the translator's output,
+      // built from bytes a stranger sent.
+      Isolate.exit(reply, _NotEncodable(e.runtimeType));
+    }
+    final (kind, bytes) = entry;
+    Isolate.exit(reply, _Translated(kind, bytes));
   }
 
   /// Writes [entry] as [kind] in what remains of the budget by [clock],
@@ -675,6 +785,41 @@ final class _TooDeep extends _Decided {
 final class _Refusing extends _Decided {
   const _Refusing(this.refusal);
   final Refuse refusal;
+}
+
+/// What the translator's isolate came to: only types, never what the
+/// translator was reading.
+sealed class _Reply {
+  const _Reply();
+}
+
+/// The entry, translated and encoded.
+final class _Translated extends _Reply {
+  const _Translated(this.kind, this.entry);
+  final SenderWritableKind kind;
+  final Uint8List entry;
+}
+
+/// The translator threw an [error] of this type.
+final class _TranslatorThrew extends _Reply {
+  const _TranslatorThrew(this.error);
+  final Type error;
+}
+
+/// The vocabulary refused the translations with an [error] of this type.
+final class _NotEncodable extends _Reply {
+  const _NotEncodable(this.error);
+  final Type error;
+}
+
+/// The isolate ran past its time.
+final class _RanPast extends _Reply {
+  const _RanPast();
+}
+
+/// The isolate ended, or failed uncaught, without sending a reply.
+final class _EndedSilent extends _Reply {
+  const _EndedSilent();
 }
 
 /// What became of a write.
