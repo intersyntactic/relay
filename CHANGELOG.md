@@ -2,8 +2,9 @@
 
 - **A translator's time is bounded.** Each delivery is translated and encoded in an isolate of its own, given half of the budget left after the answer's reserve. Past that the isolate is killed and the delivery is recorded as unreadable and answered 200. Before, a translator that looped stopped the relay, and one that spent the write's time had every retry refused with a 503.
 - A slow translation no longer holds up other requests in flight.
-- If no budget remains to translate, the relay answers 503 and gives the rate room back.
-- `serve` sends the translator to an isolate before the first request, and fails if it can't (one holding a port, socket or native resource). A translator was already required to keep nothing between deliveries; it must now also be sendable.
+- If less than 50ms remains to translate (a slow body can leave a sliver), the relay answers 503 and gives the rate room back, so the source retries with a whole budget rather than having an honest delivery recorded as unreadable for good. The same happens if the translator's isolate can't be started.
+- **Breaking:** a budget under `RelayServer.leastBudget` (350ms) is refused at construction with an `ArgumentError`, since it would leave no time to translate and every delivery would be refused.
+- `serve` sends the translator to an isolate before the first request, and fails if it can't (one holding a port, socket or native resource). Only the translator is sent, so a check or `log` that holds a port doesn't stop `serve`. A translator was already required to keep nothing between deliveries; it must now also be sendable.
 - A translator that runs out of memory still ends the process: its isolate shares the relay's heap.
 
 ## 0.23.0

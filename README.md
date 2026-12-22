@@ -61,7 +61,8 @@ await relay.serve(server);
   would never be recorded. It runs in an isolate of its own, killed if it
   passes half of the time left, and that too is recorded as `unreadable`.
   So the translator must be sendable to an isolate: `serve` refuses to
-  start with one that holds a port or socket.
+  start with one that holds a port or socket. The budget must be at least
+  `RelayServer.leastBudget` (350ms), so the translator always gets 50ms.
 - **Writes the delivery** as `<source>-event`: one entry holding the
   translations and the evidence, via
   is_relayed_event_vocabulary's `encodeRelayedDelivery`, with the budget that

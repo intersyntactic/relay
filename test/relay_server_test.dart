@@ -16,7 +16,7 @@ import 'package:is_relay/is_relay.dart';
 import 'package:test/test.dart';
 
 /// A source whose header check wants `x-test-key: good` and whose body check
-/// refuses a body of `refuse`.
+/// refuses a body of `refuse` and blocks for 400ms on `stall`.
 final class _TestCheck implements ChecksDeliveries<String> {
   final seenBodies = <Uint8List>[];
   String reason = 'bad key';
@@ -44,8 +44,14 @@ final class _TestCheck implements ChecksDeliveries<String> {
         'refused body',
       ),
       'bad response' => Record(response: JsonObject.of({'at': DateTime(2026)})),
+      'stall' => _stall(),
       _ => Record(response: JsonObject.of({'ok': vouched})),
     };
+  }
+
+  static Record _stall() {
+    sleep(const Duration(milliseconds: 400));
+    return Record(response: JsonObject.of({'ok': 'stalled'}));
   }
 }
 
@@ -526,7 +532,7 @@ void main() {
     });
 
     test('stays spent when the write went unanswered', () async {
-      await start(budget: const Duration(milliseconds: 300), burst: 1);
+      await start(budget: const Duration(milliseconds: 600), burst: 1);
       logbook.answer = _Answer.silent;
       expect((await post('one')).$1, 503);
       logbook.answer = _Answer.ok;
@@ -676,26 +682,35 @@ void main() {
 
   group('the budget', () {
     test('a logbook that never answers is a 503, in time', () async {
-      await start(budget: const Duration(milliseconds: 300));
+      await start(budget: const Duration(milliseconds: 600));
       logbook.answer = _Answer.silent;
       final clock = Stopwatch()..start();
       expect((await post('slow')).$1, 503);
       expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
     });
 
+    test('a check that spends the budget is a 503 before translating, '
+        'and gives the rate back', () async {
+      await start(budget: const Duration(milliseconds: 600), burst: 1);
+      expect(await rawStatus(body: 'stall'), 503);
+      expect(logbook.requests, isEmpty);
+      expect(logged, contains(contains('budget spent before translate')));
+      expect((await post('one')).$1, 200);
+    });
+
     test('a body trickled past the budget is refused inside it', () async {
-      await start(budget: const Duration(milliseconds: 300));
+      await start(budget: const Duration(milliseconds: 400));
       final clock = Stopwatch()..start();
       expect(await rawStatus(body: 'ab', declaredLength: 10), 408);
       // The read keeps back the answer's time, so the refusal lands before
       // the budget ends, not after it.
-      // Lands near 50 ms; without the reserve, at 300 ms or later.
-      expect(clock.elapsed, lessThan(const Duration(milliseconds: 200)));
+      // Lands near 150 ms; without the reserve, at 400 ms or later.
+      expect(clock.elapsed, lessThan(const Duration(milliseconds: 300)));
       expect(logbook.requests, isEmpty);
     });
 
     test('nothing a request starts holds its place past the budget', () async {
-      await start(budget: const Duration(milliseconds: 300), maxInFlight: 1);
+      await start(budget: const Duration(milliseconds: 600), maxInFlight: 1);
       logbook.answer = _Answer.silent;
       expect((await post('slow')).$1, 503);
       // The silent write ended with the budget, so the place is free.
@@ -833,13 +848,46 @@ void main() {
 
     test('one that runs past its time holds up no other delivery', () async {
       await start();
-      final looping = post('loop');
+      var loopAnswered = false;
+      final looping = post('loop').whenComplete(() => loopAnswered = true);
       // Let the looping delivery reach its translator first.
       await Future<void>.delayed(const Duration(milliseconds: 100));
-      final clock = Stopwatch()..start();
       expect((await post('hello')).$1, 200);
-      expect(clock.elapsed, lessThan(const Duration(milliseconds: 500)));
+      expect(loopAnswered, isFalse);
       expect((await looping).$1, 200);
+    });
+
+    test('serve starts when what the relay holds besides the translator '
+        'cannot be sent to an isolate', () async {
+      final logbook = await _FakeLogbook.start();
+      addTearDown(logbook.stop);
+      final held = ReceivePort();
+      addTearDown(held.close);
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final relay = RelayServer(
+        check: _TestCheck(),
+        translator: _TestTranslator(),
+        logbook: logbook.socket,
+        path: RelayPath.parse('/in')!,
+        budget: const Duration(seconds: 2),
+        rate: WriteRateBound(perMinute: 1, burst: 1),
+        log: (line) => held.sendPort.send(line),
+      );
+      final serving = relay.serve(server);
+      var failed = false;
+      unawaited(serving.catchError((Object _) => failed = true));
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      final req = await client.postUrl(
+        Uri.parse('http://127.0.0.1:${server.port}/in'),
+      );
+      req.headers.set('X-Test-Key', 'good');
+      req.write('hello');
+      final res = await req.close().timeout(const Duration(seconds: 3));
+      await res.drain<void>();
+      expect(failed, isFalse);
+      expect(res.statusCode, 200);
     });
 
     test(
@@ -863,6 +911,48 @@ void main() {
       },
     );
 
+    test('one that cannot be sent, driven without serve, is a 503 that '
+        'gives the rate back', () async {
+      final logbook = await _FakeLogbook.start();
+      addTearDown(logbook.stop);
+      final translator = _PortHoldingTranslator();
+      addTearDown(translator.close);
+      final logged = <String>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final relay = RelayServer(
+        check: _TestCheck(),
+        translator: translator,
+        logbook: logbook.socket,
+        path: RelayPath.parse('/in')!,
+        budget: const Duration(seconds: 2),
+        rate: WriteRateBound(perMinute: 1, burst: 1),
+        log: logged.add,
+      );
+      server.listen((req) => unawaited(relay.handle(req)));
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      Future<int> post() async {
+        final req = await client.postUrl(
+          Uri.parse('http://127.0.0.1:${server.port}/in'),
+        );
+        req.headers.set('X-Test-Key', 'good');
+        req.write('hello');
+        final res = await req.close().timeout(const Duration(seconds: 3));
+        await res.drain<void>();
+        return res.statusCode;
+      }
+
+      expect(await post(), 503);
+      // 503 again, not 429: the room was given back.
+      expect(await post(), 503);
+      expect(logbook.requests, isEmpty);
+      expect(
+        logged,
+        contains(startsWith('test relay: translator not started')),
+      );
+    });
+
     test('one for another source is refused at construction', () async {
       final logbook = await _FakeLogbook.start();
       addTearDown(logbook.stop);
@@ -875,6 +965,25 @@ void main() {
         rate: WriteRateBound(perMinute: 1, burst: 1),
       );
       expect(build, throwsArgumentError);
+    });
+
+    test('a budget that leaves no time to translate is refused at '
+        'construction', () async {
+      final logbook = await _FakeLogbook.start();
+      addTearDown(logbook.stop);
+      RelayServer<String> build(Duration budget) => RelayServer(
+        check: _TestCheck(),
+        translator: _TestTranslator(),
+        logbook: logbook.socket,
+        path: RelayPath.parse('/in')!,
+        budget: budget,
+        rate: WriteRateBound(perMinute: 1, burst: 1),
+      );
+      expect(
+        () => build(RelayServer.leastBudget - const Duration(milliseconds: 1)),
+        throwsArgumentError,
+      );
+      expect(build(RelayServer.leastBudget).budget, RelayServer.leastBudget);
     });
   });
 }

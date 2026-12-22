@@ -33,7 +33,10 @@ so the write keeps the other half. Past that, the isolate is killed and the
 delivery is recorded as `unreadable`. Without the limit, a translator that
 looped would stop the relay, and one that was slow but finished could
 spend the write's time, so the relay would answer 503 and the source
-would retry the same bytes for ever. The cost: a translator that is only
+would retry the same bytes for ever. With less than 50ms left for the
+translator, which a slow body can leave, the relay answers 503 instead,
+so the retry gets a whole budget; a budget too short to ever leave 50ms
+(`RelayServer.leastBudget`, 350ms) is refused at construction. The cost: a translator that is only
 slow under load can have an honest delivery recorded as `unreadable`.
 Running in its own isolate also means a slow translation holds up no
 other request. A translator must be sendable to an isolate (no ports,
