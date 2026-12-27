@@ -105,8 +105,14 @@ ProjectedVerdict checkBody(ExampleToken token, Uint8List body) =>
 await RelayServer.projecting(check: ExampleProjectingCheck(...), ...).serve(server);
 ```
 
-The relay encodes the projection as JSON and records it where a raw source's
-entry holds the body. A projection must keep the identity its translator
+**A source whose deliveries include card presses must project.** An approval
+card carries a secret, and a press sends it back, so the raw body would sit
+in the raw-delivery store for 30 days. Hash the secret in the check and
+project the hash.
+
+The relay encodes the projection as JSON. Those bytes are what the
+translator reads and the raw-delivery store keeps, in place of the body. A
+projection must keep the identity its translator
 builds the `EventKey` from, or two deliveries are
 decided as one. Make it versioned and deterministic too. checked_json
 refuses a value JSON can't carry where the `JsonObject` is built, so the
@@ -118,8 +124,9 @@ A check turns any input into a `Refuse` or, at worst, an `Exception`
 `serve` doesn't catch it, so the process ends and the deployment restarts
 it. A translator is the exception: see above.
 
-It keeps no record of what it has seen. The docking station decides each
-`EventKey` once, so a duplicate costs only a logbook entry.
+It keeps no record of what it has seen. A delivery sent again writes the
+same entries, which the logbook answers `AlreadyRecorded`, so a duplicate
+adds nothing.
 
 ## Deploy
 
