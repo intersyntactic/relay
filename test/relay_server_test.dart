@@ -6,11 +6,15 @@ import 'dart:typed_data';
 
 import 'package:checked_json/checked_json.dart';
 import 'package:is_content_id/is_content_id.dart' show ObjectId;
-import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
-    hide Unreadable;
-import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
-    as vocabulary
-    show Unreadable;
+import 'package:is_conversation_vocabulary/is_conversation_vocabulary.dart'
+    show
+        AddressInExternalSystem,
+        ConversationKind,
+        ReceivedText,
+        UserSaid,
+        SourceMessageId;
+import 'package:is_node_vocabulary/is_node_vocabulary.dart' show ActorId;
+import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart';
 import 'package:is_logbook_vocabulary/is_logbook_vocabulary.dart' show Kind;
 import 'package:is_relay/is_relay.dart';
 import 'package:test/test.dart';
@@ -98,10 +102,31 @@ final class _ProjectingCheck implements ChecksAndProjectsDeliveries<String> {
   }
 }
 
-/// A translator that translates every body as nothing to admit, throws on
-/// a body of `crash`, as a parser would on hostile bytes, on `flood`
-/// gives more translations than the head can hold, and on `loop` never
-/// returns.
+final _room = AddressInExternalSystem.parse('test:room')!;
+final _person = ActorId.parse('test:person')!;
+
+/// [text] said in the test platform's one room, keyed by [n].
+MessageSaid _said(String text, [int n = 1]) => MessageSaid(
+  addressInExternalSystem: _room,
+  containingAddress: null,
+  addressedTo: null,
+  postEndpoint: null,
+  key: EventKey.parse('message:$n')!,
+  node: UserSaid(
+    author: _person,
+    source: SourceMessageId.parse('room|$n')!,
+    text: ReceivedText.withBadCharactersReplaced(text),
+  ),
+  conversationKind: ConversationKind.groupChat,
+  forTheAgent: WhetherForTheAgent.mentionsTheAgent,
+  byAPerson: WhetherSaidByAPerson.saidByAPerson,
+);
+
+/// A translator that translates every body as one message saying it, and:
+/// `nothing` as nothing to admit; `two` as two messages; `crash` by
+/// throwing, as a parser would on hostile bytes; `flood` as an event with
+/// more values than checked_json holds, which can't be encoded; and `loop`
+/// by never returning.
 final class _TestTranslator implements TranslatesRelayedEvents {
   _TestTranslator([String source = 'test'])
     : source = RelayedEventSource.parse(source)!;
@@ -112,18 +137,47 @@ final class _TestTranslator implements TranslatesRelayedEvents {
   @override
   Translations translate(RelayedEvent event) =>
       switch (utf8.decode(event.bytes)) {
+        'nothing' => Translations.one(const NothingToAdmit()),
+        'two' => Translations.of([
+          Translated(_said('one', 1)),
+          Translated(_said('two', 2)),
+        ])!,
         'crash' => throw RangeError('crafted input'),
-        // More values than checked_json holds, so the head can't be encoded.
-        'flood' => Translations.of(
-          List.filled(jsonValueCountLimit + 1, const NothingToAdmit()),
-        )!,
+        'flood' => Translations.one(
+          Translated(
+            ActorsJoinedAddress.of(
+              addressInExternalSystem: _room,
+              containingAddress: null,
+              addressedTo: null,
+              postEndpoint: null,
+              from: null,
+              key: EventKey.parse('joined:1')!,
+              joiners: List.filled(jsonValueCountLimit + 1, _person),
+            )!,
+          ),
+        ),
         'loop' => _spin(),
-        _ => Translations.one(const NothingToAdmit()),
+        final text => Translations.one(Translated(_said(text))),
       };
 
   static Never _spin() {
     for (var i = 0; ; i++) {}
   }
+}
+
+/// A raw-delivery store in memory, which fails every copy while [failing].
+final class _KeptInMemory implements KeepsRawDeliveries {
+  final kept = <String, Uint8List>{};
+  var failing = false;
+
+  @override
+  Future<void> keep(RelayedEvent event) async {
+    if (failing) throw const FileSystemException('disk full');
+    kept[event.bytesSha256.hex] = event.bytes;
+  }
+
+  /// The bytes kept, as text, in the order they came.
+  List<String> get texts => [for (final b in kept.values) utf8.decode(b)];
 }
 
 /// A translator holding a port, which no isolate can be sent.
@@ -142,9 +196,9 @@ final class _PortHoldingTranslator implements TranslatesRelayedEvents {
   void close() => _port.close();
 }
 
-/// The delivery [entry] holds, failing the test when it doesn't read.
-RelayedDelivery _read(Kind kind, Uint8List entry) =>
-    switch (RelayedDelivery.read(ObjectId.of(Uint8List(1)), kind, entry)) {
+/// The translation [entry] holds, failing the test when it doesn't read.
+RelayedTranslation _read(Kind kind, Uint8List entry) =>
+    switch (RelayedTranslation.read(ObjectId.of(Uint8List(1)), kind, entry)) {
       EntryRead(:final value) => value,
       final other => throw StateError('entry did not read: $other'),
     };
@@ -177,6 +231,9 @@ final class _FakeLogbook {
 
   _Answer answer = _Answer.ok;
 
+  /// Answers for the next writes, one each, before [answer] again.
+  final answers = <_Answer>[];
+
   /// Each request, in full, as it arrived.
   final requests = <Uint8List>[];
 
@@ -199,7 +256,7 @@ final class _FakeLogbook {
     if (!called.isCompleted) called.complete();
     await hold?.future;
     final id = ObjectId.of(request).hex;
-    final line = switch (answer) {
+    final line = switch (answers.isEmpty ? answer : answers.removeAt(0)) {
       _Answer.ok => 'ok $id',
       _Answer.duplicate => 'refused duplicate $id',
       _Answer.refusedKind => 'refused kind test-event for user 1000',
@@ -246,6 +303,7 @@ void main() {
   late _ProjectingCheck projector;
   late _FakeLogbook logbook;
   late List<String> logged;
+  late _KeptInMemory raw;
   late Uri url;
   var started = false;
 
@@ -263,12 +321,14 @@ void main() {
     final translator = _TestTranslator();
     logbook = await _FakeLogbook.start();
     logged = [];
+    raw = _KeptInMemory();
     final relayPath = RelayPath.parse('/in')!;
     final rate = WriteRateBound(perMinute: 1, burst: burst);
     final relay = projecting
         ? RelayServer.projecting(
             check: projector,
             translator: translator,
+            rawDeliveries: raw,
             logbook: logbook.socket,
             path: relayPath,
             budget: budget,
@@ -281,6 +341,7 @@ void main() {
         : RelayServer(
             check: check,
             translator: translator,
+            rawDeliveries: raw,
             logbook: logbook.socket,
             path: relayPath,
             budget: budget,
@@ -379,14 +440,43 @@ void main() {
         expect(jsonDecode(body), {'ok': 'good'});
         final (kind, entry) = _FakeLogbook.parse(logbook.requests.single);
         expect(kind.name, 'test-event');
-        final delivery = _read(kind, entry);
-        expect(utf8.decode(delivery.event.bytes), 'hello');
+        final translation = _read(kind, entry);
+        expect(translation.event, isA<MessageSaid>());
+        // The entry names the delivery by the hash its bytes are kept under.
+        expect(raw.kept.keys, [translation.relayedEventBytesSha256.hex]);
+        expect(raw.texts, ['hello']);
+        // sha256("hello"), as `printf hello | shasum -a 256` prints it.
+        expect(
+          translation.relayedEventBytesSha256.hex,
+          '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824',
+        );
       },
     );
 
     test('already recorded is also a 200', () async {
       logbook.answer = _Answer.duplicate;
       expect((await post('again')).$1, 200);
+    });
+
+    test('a retry whose entries are all already recorded is a 200', () async {
+      expect((await post('two')).$1, 200);
+      logbook.answer = _Answer.duplicate;
+      expect((await post('two')).$1, 200);
+      expect(logbook.requests, hasLength(4));
+      // The same bytes again: an entry holds no clock.
+      expect(logbook.requests[2], logbook.requests[0]);
+      expect(logbook.requests[3], logbook.requests[1]);
+    });
+
+    test('a copy the raw store fails is logged loudly and the delivery is '
+        'still recorded and answered 200', () async {
+      raw.failing = true;
+      expect((await post('hello')).$1, 200);
+      expect(logbook.requests, hasLength(1));
+      expect(
+        logged,
+        contains(startsWith('test relay: RAW DELIVERY NOT KEPT 2cf24dba')),
+      );
     });
 
     test('a response checked_json refuses to build is a 500 before anything '
@@ -523,6 +613,21 @@ void main() {
       expect((await post('one')).$1, 200);
     });
 
+    test('stays spent when a later entry is certainly not written: the '
+        'first is in', () async {
+      await start(burst: 1);
+      logbook.answers.addAll([_Answer.ok, _Answer.refusedKind]);
+      expect((await post('two')).$1, 503);
+      expect((await post('two')).$1, 429);
+    });
+
+    test('is spent once per delivery, not once per entry', () async {
+      await start(burst: 2);
+      expect((await post('two')).$1, 200);
+      expect((await post('nothing')).$1, 200);
+      expect((await post('hello')).$1, 429);
+    });
+
     test('stays spent when the write failed partway: it may be in', () async {
       await start(burst: 1);
       logbook.answer = _Answer.failed;
@@ -636,6 +741,7 @@ void main() {
         () => RelayServer(
           check: _TestCheck(),
           translator: _TestTranslator(),
+          rawDeliveries: _KeptInMemory(),
           logbook: LogbookSocket.parse('/x')!,
           path: RelayPath.parse('/in')!,
           budget: const Duration(seconds: 1),
@@ -730,19 +836,19 @@ void main() {
       expect(jsonDecode(body), {'ok': 'good'});
       final (kind, entry) = _FakeLogbook.parse(logbook.requests.single);
       expect(kind.name, 'test-event');
-      final delivery = _read(kind, entry);
-      expect(jsonDecode(utf8.decode(delivery.event.bytes)), {
-        'projection': 1,
-        'text': 'hi',
-      });
+      final translation = _read(kind, entry);
+      // The projection is what the translator read, so it is what is kept
+      // and what the entry names.
+      expect(raw.kept.keys, [translation.relayedEventBytesSha256.hex]);
+      expect(jsonDecode(raw.texts.single), {'projection': 1, 'text': 'hi'});
     });
 
     test('a field the projection leaves out is not recorded', () async {
       await post(withToken);
       final request = logbook.requests.single;
       final (kind, entry) = _FakeLogbook.parse(request);
-      final delivery = _read(kind, entry);
-      expect(utf8.decode(delivery.event.bytes), isNot(contains('SECRET')));
+      _read(kind, entry);
+      expect(raw.texts.single, isNot(contains('SECRET')));
       expect(utf8.decode(request), isNot(contains('SECRET')));
     });
 
@@ -794,56 +900,61 @@ void main() {
   });
   group('the translator', () {
     /// The recorded delivery of the [n]th write.
-    RelayedDelivery written(int n) {
+    RelayedTranslation written(int n) {
       final (kind, body) = _FakeLogbook.parse(logbook.requests[n]);
       return _read(kind, body);
     }
 
-    test('its translation is recorded beside the evidence', () async {
+    test('each translated event is its own entry, in order, all naming '
+        'the delivery', () async {
       await start();
-      expect((await post('hello')).$1, 200);
-      final delivery = written(0);
-      expect(delivery.translation.translations.items, [isA<NothingToAdmit>()]);
-      expect(utf8.decode(delivery.event.bytes), 'hello');
+      expect((await post('two')).$1, 200);
+      expect(logbook.requests, hasLength(2));
+      final (first, second) = (written(0), written(1));
+      expect(
+        [first.event.key.value, second.event.key.value],
+        ['message:1', 'message:2'],
+      );
+      expect(first.relayedEventBytesSha256, second.relayedEventBytesSha256);
+      expect(raw.kept.keys, [first.relayedEventBytesSha256.hex]);
     });
 
-    test('a throw is recorded as unreadable and answered 200', () async {
+    test('nothing to admit writes nothing and is answered 200', () async {
+      await start();
+      expect((await post('nothing')).$1, 200);
+      expect(logbook.requests, isEmpty);
+      expect(raw.texts, ['nothing']);
+    });
+
+    test('a throw writes nothing and is answered 200', () async {
       await start();
       expect((await post('crash')).$1, 200);
-      final delivery = written(0);
-      expect(delivery.translation.translations.items, [
-        isA<vocabulary.Unreadable>(),
-      ]);
-      expect(utf8.decode(delivery.event.bytes), 'crash');
+      expect(logbook.requests, isEmpty);
+      expect(raw.texts, ['crash']);
       expect(logged, contains('test relay: translator threw RangeError'));
     });
 
-    test('translations that cannot be encoded are recorded as unreadable '
-        'and answered 200', () async {
+    test('translations that cannot be encoded write nothing and are '
+        'answered 200', () async {
       await start();
       expect((await post('flood')).$1, 200);
-      final delivery = written(0);
-      expect(delivery.translation.translations.items, [
-        isA<vocabulary.Unreadable>(),
-      ]);
-      expect(utf8.decode(delivery.event.bytes), 'flood');
+      expect(logbook.requests, isEmpty);
       expect(
         logged,
         contains(startsWith('test relay: translations not encodable')),
       );
     });
 
-    test('one that runs past its time is killed, recorded as unreadable '
-        'and answered 200 inside the budget', () async {
-      await start();
+    test('one that runs past its time is killed and refused 503 inside the '
+        'budget, and the room stays spent', () async {
+      await start(burst: 1);
       final clock = Stopwatch()..start();
-      expect((await post('loop')).$1, 200);
+      expect((await post('loop')).$1, 503);
       expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
-      final delivery = written(0);
-      expect(delivery.translation.translations.items, [
-        isA<vocabulary.Unreadable>(),
-      ]);
+      expect(logbook.requests, isEmpty);
+      expect(raw.texts, ['loop']);
       expect(logged, contains(startsWith('test relay: translator ran past')));
+      expect((await post('hello')).$1, 429);
     });
 
     test('one that runs past its time holds up no other delivery', () async {
@@ -854,7 +965,7 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect((await post('hello')).$1, 200);
       expect(loopAnswered, isFalse);
-      expect((await looping).$1, 200);
+      expect((await looping).$1, 503);
     });
 
     test('serve starts when what the relay holds besides the translator '
@@ -868,6 +979,7 @@ void main() {
       final relay = RelayServer(
         check: _TestCheck(),
         translator: _TestTranslator(),
+        rawDeliveries: _KeptInMemory(),
         logbook: logbook.socket,
         path: RelayPath.parse('/in')!,
         budget: const Duration(seconds: 2),
@@ -902,6 +1014,7 @@ void main() {
         final relay = RelayServer(
           check: _TestCheck(),
           translator: translator,
+          rawDeliveries: _KeptInMemory(),
           logbook: logbook.socket,
           path: RelayPath.parse('/in')!,
           budget: const Duration(seconds: 1),
@@ -923,6 +1036,7 @@ void main() {
       final relay = RelayServer(
         check: _TestCheck(),
         translator: translator,
+        rawDeliveries: _KeptInMemory(),
         logbook: logbook.socket,
         path: RelayPath.parse('/in')!,
         budget: const Duration(seconds: 2),
@@ -959,6 +1073,7 @@ void main() {
       RelayServer<String> build() => RelayServer(
         check: _TestCheck(),
         translator: _TestTranslator('other'),
+        rawDeliveries: _KeptInMemory(),
         logbook: logbook.socket,
         path: RelayPath.parse('/in')!,
         budget: const Duration(seconds: 1),
@@ -974,6 +1089,7 @@ void main() {
       RelayServer<String> build(Duration budget) => RelayServer(
         check: _TestCheck(),
         translator: _TestTranslator(),
+        rawDeliveries: _KeptInMemory(),
         logbook: logbook.socket,
         path: RelayPath.parse('/in')!,
         budget: budget,

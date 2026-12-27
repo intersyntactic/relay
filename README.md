@@ -2,8 +2,9 @@
 
 What every Intersyntactic relay shares. A relay is the public entry point for
 one outside source. It takes a delivery, checks it with the source's check,
-translates it with the source's translator, records the evidence and its
-translation as one logbook entry, and only then answers. The logbook is its only way
+translates it with the source's translator, records each translated event
+as a logbook entry of its own, keeps the delivery's bytes for 30 days
+outside the logbook, and only then answers. The logbook is its only way
 out: downstream reads the logbook.
 
 is_relay names no source. Each relay package's README says how its source
@@ -35,6 +36,10 @@ final env = Platform.environment;
 final relay = RelayServer(
   check: ExampleCheck(...),
   translator: ExampleTranslator(), // for the same source as the check
+  // A folder outside the logbook's and its backups, mode 0700.
+  rawDeliveries: RawDeliveriesInDayFolders.open(
+    Directory(env['RAW_DELIVERIES'] ?? ''),
+  )!,
   logbook: LogbookSocket.parse(env['LOGBOOK_SOCKET'] ?? '')!,
   path: RelayPath.parse('/example/events')!,
   budget: const Duration(milliseconds: 2500), // inside the source's deadline
@@ -54,21 +59,26 @@ await relay.serve(server);
 - **Checks it.** The check sees a view it can't write to, so for a raw
   source the bytes recorded are the bytes checked.
 - **Takes room** from the source's write-rate bound.
+- **Keeps the bytes** its translator reads in the raw-delivery store, named
+  by their sha256, for 30 days. A copy that fails is logged as `RAW
+  DELIVERY NOT KEPT` and never refuses the delivery.
 - **Translates it.** The translator keeps nothing between deliveries. One
-  that throws (hostile bytes often reach a parser's `RangeError`) is
-  recorded as `unreadable`, and answered like any
-  recorded delivery: a 5xx would have the source retry the same bytes, which
-  would never be recorded. It runs in an isolate of its own, killed if it
-  passes half of the time left, and that too is recorded as `unreadable`.
+  that throws (hostile bytes often reach a parser's `RangeError`) writes
+  nothing and is answered 200, as a delivery with nothing to admit is: a
+  5xx would have the source retry the same bytes, which would throw again.
+  It runs in an isolate of its own, killed if it passes half of the time
+  left, and that is a 503, since a loaded host may finish it on the retry.
   So the translator must be sendable to an isolate: `serve` refuses to
   start with one that holds a port or socket. The budget must be at least
   `RelayServer.leastBudget` (350ms), so the translator always gets 50ms.
-- **Writes the delivery** as `<source>-event`: one entry holding the
-  translations and the evidence, via
-  is_relayed_event_vocabulary's `encodeRelayedDelivery`, with the budget that
-  remains as the write's timeout.
-- **Answers 2xx** only on `Written` or `AlreadyRecorded`. Every other answer
-  is a refusal, so the source can send the delivery again.
+- **Writes each translated event** as a `<source>-event` entry of its own,
+  in the delivery's order, via is_relayed_event_vocabulary's
+  `encodeRelayedTranslations`. Each names the delivery by the sha256 of the
+  bytes the translator read, and holds no clock, so a delivery sent again
+  writes the same entries and gets `AlreadyRecorded`.
+- **Answers 2xx** only once every entry is `Written` or `AlreadyRecorded`.
+  Every other answer is a refusal, so the source can send the delivery
+  again.
 
 ### A source that mustn't be recorded raw
 

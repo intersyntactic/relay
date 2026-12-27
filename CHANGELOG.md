@@ -1,3 +1,12 @@
+## 0.25.0
+
+- **Breaking: one entry per translated event.** Requires is_relayed_event_vocabulary ^0.13.0. A delivery is written as one `<source>-event` entry per translated event, via `encodeRelayedTranslations`, each naming the delivery by the sha256 of the bytes its translator read. No entry holds the delivery's bytes or a clock, so a delivery sent again writes the same entries and gets `AlreadyRecorded`. The 2xx waits for every entry.
+- **A delivery with no translated event writes nothing and is answered 200**: nothing to admit, unreadable, a translator that throws, or translations the vocabulary refuses to encode. A retry would fail the same way.
+- **A translator that runs out of time is a 503**, with the write-rate room kept, since a loaded host may finish it on the retry. In 0.24.0 it was recorded as unreadable.
+- **Breaking: a required `rawDeliveries: KeepsRawDeliveries`.** `RawDeliveriesInDayFolders.open(root)` keeps the bytes the translator read under `<root>/<UTC day>/<sha256>` and deletes day folders 30 days after their day. It returns null for a root that the group or others can open. A copy that fails or hangs is logged as `RAW DELIVERY NOT KEPT <sha256>`, and the delivery is still recorded.
+- The write-rate bound counts each accepted delivery, not each entry. A delivery that writes nothing still spends it.
+- If the first entry is certainly not written, the rate room is given back. A later entry's failure keeps the room spent, since the delivery is partly in.
+
 ## 0.24.0
 
 - **A translator's time is bounded.** Each delivery is translated and encoded in an isolate of its own, given half of the budget left after the answer's reserve. Past that the isolate is killed and the delivery is recorded as unreadable and answered 200. Before, a translator that looped stopped the relay, and one that spent the write's time had every retry refused with a 503.

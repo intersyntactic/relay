@@ -299,7 +299,7 @@ final class RelayServer<V extends Object> {
 
   /// The least time a translator is given. With less left, the delivery is
   /// answered 503 for the source to retry with a whole budget, rather than
-  /// recorded as unreadable for good because a slow body left a sliver.
+  /// timed out because a slow body left a sliver.
   static const _leastToTranslate = Duration(milliseconds: 50);
 
   /// Serves [server] until it closes, each request on its own.
@@ -308,7 +308,7 @@ final class RelayServer<V extends Object> {
   /// check, and is not caught: it ends the process, and the deployment
   /// restarts it. So a check must turn any input into a [Refuse] or an
   /// `Exception` (answered 500), never an `Error`. A translator's throw is
-  /// different: it is recorded as unreadable.
+  /// different: it writes nothing and is answered 200.
   ///
   /// Before the first request it sends the translator to an isolate once,
   /// so one holding something an isolate can't take (a port, a socket)
@@ -352,8 +352,7 @@ final class RelayServer<V extends Object> {
     Stopwatch clock,
     Duration Function() left,
   ) async {
-    // Read once, as the request arrives: the header check's clock and the
-    // entry's receivedAt.
+    // Read once, as the request arrives: the header check's clock.
     final arrived = _now();
     // wire-ok: the HTTP method, checked against the one we accept.
     if (req.method != 'POST') {
@@ -463,16 +462,30 @@ final class RelayServer<V extends Object> {
         left,
       );
     }
-    final entries = await _entriesOf(event, within);
-    if (entries == null) {
-      // Nothing was translated, so the retry may be: give the room back.
-      rate.giveBack();
-      return _refuse(
-        req,
-        RefusalStatus.serviceUnavailable,
-        'translator not started',
-        left,
-      );
+    final List<(SenderWritableKind, Uint8List)> entries;
+    switch (await _entriesOf(event, within)) {
+      case _Entries(entries: final e):
+        entries = e;
+      case _NotStarted():
+        // Nothing was translated, so the retry may be: give the room back.
+        rate.giveBack();
+        return _refuse(
+          req,
+          RefusalStatus.serviceUnavailable,
+          'translator not started',
+          left,
+        );
+      case _RanOut():
+        // A loaded host may finish it on the retry, and a 200 here would
+        // leave a real message only in the raw store. The room stays
+        // spent, so a delivery that runs out every time is bounded by the
+        // rate as well as the platform's retry limit.
+        return _refuse(
+          req,
+          RefusalStatus.serviceUnavailable,
+          'translator ran out of time',
+          left,
+        );
     }
     final whys = <String>[];
     for (final (i, (kind, entry)) in entries.indexed) {
@@ -518,18 +531,15 @@ final class RelayServer<V extends Object> {
 
   /// The entries recording [event]'s translated events, translated and
   /// encoded in an isolate of its own that is killed if it runs past
-  /// [within], or null when that isolate couldn't be started. Translations
-  /// that don't arrive in time, that the translator throws on, or that the
-  /// vocabulary refuses to encode make no entries, as an unreadable
-  /// delivery's don't, so the delivery is still answered, and the source's
-  /// retry of the same bytes is decided once rather than refused for ever.
+  /// [within]: [_RanOut] then, and [_NotStarted] when the isolate couldn't
+  /// be started. Translations that the translator throws on, or that the
+  /// vocabulary refuses to encode, make no entries, as an unreadable
+  /// delivery's don't: a retry of the same bytes would fail the same way,
+  /// so the delivery is answered rather than refused for ever.
   ///
   /// The isolate shares this one's heap, so a translator that runs out of
   /// memory still ends the process; only its time is bounded.
-  Future<List<(SenderWritableKind, Uint8List)>?> _entriesOf(
-    RelayedEvent event,
-    Duration within,
-  ) async {
+  Future<_Translation> _entriesOf(RelayedEvent event, Duration within) async {
     final clock = Stopwatch()..start();
     final port = ReceivePort();
     final Isolate isolate;
@@ -548,7 +558,7 @@ final class RelayServer<V extends Object> {
       // ArgumentError when [handle] is driven without [serve]'s check.
       port.close();
       log('${check.source} relay: translator not started ${e.runtimeType}');
-      return null;
+      return const _NotStarted();
     }
     final _Reply reply = switch (await port.first.timeout(
       within - clock.elapsed,
@@ -560,7 +570,7 @@ final class RelayServer<V extends Object> {
     };
     switch (reply) {
       case _Translated(:final entries):
-        return entries;
+        return _Entries(entries);
       case _TranslatorThrew(:final error):
         log('${check.source} relay: translator threw $error');
       case _NotEncodable(:final error):
@@ -571,10 +581,11 @@ final class RelayServer<V extends Object> {
           '${check.source} relay: translator ran past '
           '${within.inMilliseconds}ms',
         );
+        return const _RanOut();
       case _EndedSilent():
         log('${check.source} relay: translator isolate ended without a reply');
     }
-    return const [];
+    return const _Entries([]);
   }
 
   /// Runs in the translator's isolate: [job]'s event translated and
@@ -818,6 +829,27 @@ final class _TooDeep extends _Decided {
 final class _Refusing extends _Decided {
   const _Refusing(this.refusal);
   final Refuse refusal;
+}
+
+/// What became of translating a delivery.
+sealed class _Translation {
+  const _Translation();
+}
+
+/// The entries to write: one per translated event, perhaps none.
+final class _Entries extends _Translation {
+  const _Entries(this.entries);
+  final List<(SenderWritableKind, Uint8List)> entries;
+}
+
+/// The translator's isolate couldn't be started.
+final class _NotStarted extends _Translation {
+  const _NotStarted();
+}
+
+/// The translator ran past its time and was killed.
+final class _RanOut extends _Translation {
+  const _RanOut();
 }
 
 /// What the translator's isolate came to: only types, never what the
