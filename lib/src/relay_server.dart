@@ -299,6 +299,14 @@ final class RelayServer<V extends Object> {
   /// never given less, so a refusal can still reach the sender.
   static const _leastToAnswer = Duration(milliseconds: 250);
 
+  /// The least time a raw copy is given, out of the answer's reserve when
+  /// the writes have spent the rest.
+  static const _leastToKeep = Duration(milliseconds: 50);
+
+  /// Copies to [rawDeliveries] started and not yet finished, timed out or
+  /// not.
+  var _copiesRunning = 0;
+
   /// The least time a translator is given. With less left, the delivery is
   /// answered 503 for the source to retry with a whole budget, rather than
   /// timed out because a slow body left a sliver.
@@ -450,10 +458,6 @@ final class RelayServer<V extends Object> {
     }
 
     final event = RelayedEvent(source: check.source, bytes: recording.bytes);
-    // Beside the translation, and awaited before a 2xx within what the
-    // budget leaves, so a copy that fails or hangs is logged against the
-    // delivery that was answered; it never refuses the delivery.
-    final kept = _keepRaw(event, budget - clock.elapsed - _leastToAnswer);
     // Half of what remains, so the writes keep the other half.
     final within = (budget - clock.elapsed - _leastToAnswer) ~/ 2;
     if (within < _leastToTranslate) {
@@ -508,7 +512,13 @@ final class RelayServer<V extends Object> {
           return _refuse(req, RefusalStatus.serviceUnavailable, why, left);
       }
     }
-    await kept;
+    // Only now, on the one path the source won't resend: a refused delivery
+    // is kept on its retry, so the store grows only with spent rate room.
+    final leftToKeep = budget - clock.elapsed - _leastToAnswer;
+    await _keepRaw(
+      event,
+      leftToKeep > _leastToKeep ? leftToKeep : _leastToKeep,
+    );
     return _send(
       req,
       200,
@@ -520,10 +530,21 @@ final class RelayServer<V extends Object> {
 
   /// Keeps [event]'s bytes in [rawDeliveries] [within] that time, logging
   /// loudly when it can't: the copy is for checking later, and losing one
-  /// must never lose the delivery.
+  /// must never lose the delivery. A timed-out copy can't be cancelled, so
+  /// at most [maxInFlight] are left running; past that, copies are skipped
+  /// and logged until the store answers again.
   Future<void> _keepRaw(RelayedEvent event, Duration within) async {
+    if (_copiesRunning >= maxInFlight) {
+      log(
+        '${check.source} relay: RAW DELIVERY NOT KEPT '
+        '${event.bytesSha256.hex}: $_copiesRunning copies still running',
+      );
+      return;
+    }
+    _copiesRunning++;
+    final copy = rawDeliveries.keep(event).whenComplete(() => _copiesRunning--);
     try {
-      await rawDeliveries.keep(event).timeout(within);
+      await copy.timeout(within);
     } on Object catch (e) {
       // Catches an Error too: a store's bug must not end the process.
       log(

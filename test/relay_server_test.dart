@@ -489,6 +489,27 @@ void main() {
       expect(logbook.requests[3], logbook.requests[1]);
     });
 
+    test('a refused delivery keeps no copy: its retry will', () async {
+      logbook.answer = _Answer.refusedKind;
+      expect((await post('hello')).$1, 503);
+      expect(raw.texts, isEmpty);
+      logbook.answer = _Answer.ok;
+      expect((await post('hello')).$1, 200);
+      expect(raw.texts, ['hello']);
+    });
+
+    test('copies left hanging are capped at the in-flight cap, and past it '
+        'skipped and logged', () async {
+      await server.close(force: true);
+      await logbook.stop();
+      await start(budget: const Duration(milliseconds: 600), maxInFlight: 2);
+      raw.hanging = true;
+      for (final body in ['a', 'b', 'c']) {
+        expect((await post(body)).$1, 200);
+      }
+      expect(logged, contains(endsWith(': 2 copies still running')));
+    });
+
     test('a copy that hangs is logged loudly before the 200, inside the '
         'budget', () async {
       raw.hanging = true;
@@ -1000,7 +1021,8 @@ void main() {
       expect((await post('loop')).$1, 503);
       expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
       expect(logbook.requests, isEmpty);
-      expect(raw.texts, ['loop']);
+      // Refused, so kept on the retry that is answered, not now.
+      expect(raw.texts, isEmpty);
       expect(logged, contains(startsWith('test relay: translator ran past')));
       expect((await post('hello')).$1, 429);
     });

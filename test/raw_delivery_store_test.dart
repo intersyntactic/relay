@@ -18,20 +18,31 @@ const _helloSha256 =
 
 void main() {
   late Directory root;
+  final logged = <String>[];
   var now = DateTime.utc(2026, 12, 27, 23, 59);
 
   setUp(() async {
     root = await Directory.systemTemp.createTemp('raw');
     await _chmod('700', root);
     now = DateTime.utc(2026, 12, 27, 23, 59);
+    logged.clear();
   });
   tearDown(() => root.delete(recursive: true));
 
-  RawDeliveriesInDayFolders open() =>
-      switch (RawDeliveriesInDayFolders.open(root, now: () => now)) {
-        Opened(:final store) => store,
-        RootRefused(:final reason) => fail('refused: ${reason.why}'),
-      };
+  RawDeliveriesInDayFolders open({
+    Duration sweepEvery = const Duration(hours: 1),
+  }) => switch (RawDeliveriesInDayFolders.open(
+    root,
+    now: () => now,
+    sweepEvery: sweepEvery,
+    log: logged.add,
+  )) {
+    Opened(:final store) => () {
+      addTearDown(store.close);
+      return store;
+    }(),
+    RootRefused(:final reason) => fail('refused: ${reason.why}'),
+  };
 
   RootRefusal? refusalOf(OpeningRawDeliveries opening) => switch (opening) {
     Opened() => null,
@@ -158,17 +169,34 @@ void main() {
       await day('2026-11-26');
       await day('2026-11-27');
       await day('2026-12-27');
-      open();
+      // Joins the sweep opening started.
+      await open().deleteExpired();
       expect(left(), ['2026-11-27', '2026-12-27']);
     });
 
-    test('the first copy of a new day deletes what has expired', () async {
-      final store = open();
+    test('a quiet store still sweeps on its timer', () async {
+      final store = open(sweepEvery: const Duration(milliseconds: 20));
       await store.keep(_event('hello'));
       now = now.add(const Duration(days: 31));
-      await store.keep(_event('later'));
-      expect(left(), ['2027-01-27']);
+      // No copy is made: only the timer can delete it.
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(left(), isEmpty);
     });
+
+    test(
+      'a folder it cannot delete is logged, and the rest are swept',
+      () async {
+        await day('2026-11-01');
+        await day('2026-11-02');
+        final stuck = Directory('${root.path}/2026-11-01');
+        await File('${stuck.path}/held').writeAsString('x');
+        await _chmod('500', stuck);
+        addTearDown(() => _chmod('700', stuck));
+        await open().deleteExpired();
+        expect(left(), ['2026-11-01']);
+        expect(logged, contains(startsWith('RAW DELIVERIES NOT DELETED')));
+      },
+    );
   });
 }
 

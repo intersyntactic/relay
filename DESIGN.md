@@ -125,11 +125,11 @@ latest, and the in-flight cap bounds all unfinished work.
    source's **write-rate bound**, or answer 429. This comes after the check
    so that only authentic deliveries spend the bound. At the door, an
    unauthenticated sender could use it up and shut out the source.
-4. **Keep** the bytes the translator will read in the raw-delivery store,
-   beside the translation, never in the answer's way.
-5. **Translate** it, and **write** one entry per translated event, in the
+4. **Translate** it, and **write** one entry per translated event, in the
    delivery's order, through is_logbook_client's `LogbookWriter.write`, as
    `<source>-event` via `encodeRelayedTranslations`.
+5. **Keep** the bytes the translator read in the raw-delivery store, only
+   when the answer will be 2xx: a refused delivery is kept on its retry.
 6. **Answer.** `Written` or `AlreadyRecorded` for every entry → 2xx, with
    the check's response body if it gave one; a delivery with no translated
    event has nothing to write and is answered 2xx too. Any write failing,
@@ -333,15 +333,28 @@ translator ever isn't.
 `RawDeliveriesInDayFolders`: `<root>/<UTC day>/<sha256>`, for checking a
 translation by translating its bytes again. Every relay reads the root
 from `RAW_DELIVERIES_ROOT`. A day folder is deleted 30 days after its day
-ends, at start and on the first copy of each new day, and the sweep deletes
-nothing else. Opening refuses a root that is a link or a file, is open to
+ends, by a sweep at start and every hour after, whatever the traffic, off
+any request's path; the sweep deletes nothing else, and a folder it can't
+delete is logged as `RAW DELIVERIES NOT DELETED`. Opening refuses a root that is a link or a file, is open to
 the group or others, can't be listed by the relay's user, or holds anything
 but day folders: a root set by mistake to a folder in use fails at start
 rather than being swept. A copy that fails or hangs is logged as `RAW
 DELIVERY NOT KEPT` with the hash and never refuses the delivery: the copy is
-for checking later, and losing one must not lose the message. It is awaited
-before the 2xx, within what the budget leaves, so the log line belongs to
-the delivery that was answered. The store is
+for checking later, and losing one must not lose the message. It is made
+only on the 2xx path, the one the source won't resend, and awaited before
+the answer within what the budget leaves (at least 50ms), so the log line
+belongs to the delivery that was answered, and only deliveries that spent
+write-rate room are kept. A timed-out copy can't be cancelled, so at most
+the in-flight cap's worth are left running; past that, copies are skipped
+and logged.
+
+**A known limit: a delivery of very many events.** Its entries are written
+one after another, so its order in the logbook is the delivery's, inside
+the half of the budget the translator leaves. One that can't all be
+written in time is a 503, and its retry finds the first entries
+`AlreadyRecorded`, which the logbook answers before its disk sync, so each
+retry gets further. A platform that batches hundreds of events into one
+delivery could still exhaust its retries first; no source does today. The store is
 deletable by design: it holds what strangers sent, which the logbook could
 never delete.
 

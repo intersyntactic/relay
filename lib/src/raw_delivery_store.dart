@@ -2,6 +2,7 @@
 /// the logbook.
 library;
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
@@ -24,7 +25,7 @@ abstract interface class KeepsRawDeliveries {
 /// The root must live outside the logbook's folder and its backups: what it
 /// holds is what strangers sent, which only deleting can take back.
 final class RawDeliveriesInDayFolders implements KeepsRawDeliveries {
-  RawDeliveriesInDayFolders._(this.root, this.keepFor, this._now);
+  RawDeliveriesInDayFolders._(this.root, this.keepFor, this._now, this._log);
 
   /// The environment variable naming the store's root, which every relay
   /// reads through [openFromEnvironment].
@@ -35,13 +36,21 @@ final class RawDeliveriesInDayFolders implements KeepsRawDeliveries {
   static OpeningRawDeliveries openFromEnvironment(
     Map<String, String> environment, {
     Duration keepFor = const Duration(days: 30),
+    Duration sweepEvery = const Duration(hours: 1),
     DateTime Function() now = DateTime.now,
+    void Function(String line) log = _stderr,
   }) => switch (environment[rootVariable]) {
     null || '' => const RootRefused(RootRefusal.unset),
     final path when !path.startsWith('/') => const RootRefused(
       RootRefusal.notAbsolute,
     ),
-    final path => open(Directory(path), keepFor: keepFor, now: now),
+    final path => open(
+      Directory(path),
+      keepFor: keepFor,
+      sweepEvery: sweepEvery,
+      now: now,
+      log: log,
+    ),
   };
 
   /// The store at [root], which must be a directory itself (not a link to
@@ -49,11 +58,14 @@ final class RawDeliveriesInDayFolders implements KeepsRawDeliveries {
   /// listable by this process, which under that mode means it is the
   /// owner's, and holding nothing but day folders, so a root set by mistake
   /// to a folder in use is refused rather than swept. Folders past [keepFor]
-  /// are deleted before it is returned.
+  /// are deleted at once and then every [sweepEvery], whatever the traffic,
+  /// off any request's path, until [close].
   static OpeningRawDeliveries open(
     Directory root, {
     Duration keepFor = const Duration(days: 30),
+    Duration sweepEvery = const Duration(hours: 1),
     DateTime Function() now = DateTime.now,
+    void Function(String line) log = _stderr,
   }) {
     switch (FileSystemEntity.typeSync(root.path, followLinks: false)) {
       case FileSystemEntityType.notFound:
@@ -81,9 +93,13 @@ final class RawDeliveriesInDayFolders implements KeepsRawDeliveries {
       (e) => e is Directory && _dayForm.hasMatch(_nameOf(e)),
     );
     if (!ours) return const RootRefused(RootRefusal.notTheStores);
-    return Opened(
-      RawDeliveriesInDayFolders._(root, keepFor, now)..deleteExpired(),
+    final store = RawDeliveriesInDayFolders._(root, keepFor, now, log);
+    unawaited(store.deleteExpired());
+    store._sweeps = Timer.periodic(
+      sweepEvery,
+      (_) => unawaited(store.deleteExpired()),
     );
+    return Opened(store);
   }
 
   final Directory root;
@@ -92,14 +108,13 @@ final class RawDeliveriesInDayFolders implements KeepsRawDeliveries {
   final Duration keepFor;
 
   final DateTime Function() _now;
-
-  String? _sweptOn;
+  final void Function(String line) _log;
+  Timer? _sweeps;
+  Future<void>? _sweeping;
 
   @override
   Future<void> keep(RelayedEvent event) async {
-    final day = _dayOf(_now());
-    if (day != _sweptOn) deleteExpired();
-    final folder = Directory('${root.path}/$day');
+    final folder = Directory('${root.path}/${_dayOf(_now())}');
     await folder.create();
     final name = event.bytesSha256.hex;
     final file = File('${folder.path}/$name');
@@ -111,24 +126,36 @@ final class RawDeliveriesInDayFolders implements KeepsRawDeliveries {
   }
 
   /// Deletes every day folder whose day ended more than [keepFor] ago, and
-  /// nothing else.
-  void deleteExpired() {
-    final now = _now().toUtc();
-    final oldestKept = _dayOf(now.subtract(keepFor));
-    for (final entry in root.listSync(followLinks: false)) {
-      final name = _nameOf(entry);
-      if (entry is Directory &&
-          _dayForm.hasMatch(name) &&
-          name.compareTo(oldestKept) < 0) {
+  /// nothing else. A folder it can't delete is logged and the rest are
+  /// still swept; a sweep already running is joined, not doubled.
+  Future<void> deleteExpired() =>
+      _sweeping ??= _sweep().whenComplete(() => _sweeping = null);
+
+  Future<void> _sweep() async {
+    final oldestKept = _dayOf(_now().toUtc().subtract(keepFor));
+    try {
+      await for (final entry in root.list(followLinks: false)) {
+        final name = _nameOf(entry);
+        if (entry is! Directory ||
+            !_dayForm.hasMatch(name) ||
+            name.compareTo(oldestKept) >= 0) {
+          continue;
+        }
         try {
-          entry.deleteSync(recursive: true);
+          await entry.delete(recursive: true);
         } on PathNotFoundException {
           // Another sweep of the same root got there first.
+        } on FileSystemException catch (e) {
+          _log('RAW DELIVERIES NOT DELETED ${root.path}/$name: ${e.message}');
         }
       }
+    } on FileSystemException catch (e) {
+      _log('RAW DELIVERIES NOT SWEPT ${root.path}: ${e.message}');
     }
-    _sweptOn = _dayOf(now);
   }
+
+  /// Stops the sweeps; what is kept stays.
+  void close() => _sweeps?.cancel();
 
   static String _nameOf(FileSystemEntity e) =>
       e.uri.pathSegments.lastWhere((s) => s.isNotEmpty);
@@ -180,3 +207,5 @@ enum RootRefusal {
   /// What to tell whoever deploys the relay.
   final String why;
 }
+
+void _stderr(String line) => stderr.writeln(line);

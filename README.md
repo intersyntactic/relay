@@ -67,9 +67,6 @@ await relay.serve(server);
 - **Checks it.** The check sees a view it can't write to, so for a raw
   source the bytes recorded are the bytes checked.
 - **Takes room** from the source's write-rate bound.
-- **Keeps the bytes** its translator reads in the raw-delivery store, named
-  by their sha256, for 30 days. A copy that fails is logged as `RAW
-  DELIVERY NOT KEPT` and never refuses the delivery.
 - **Translates it.** The translator keeps nothing between deliveries. One
   that throws (hostile bytes often reach a parser's `RangeError`) writes
   nothing and is answered 200, as a delivery with nothing to admit is: a
@@ -84,6 +81,10 @@ await relay.serve(server);
   `encodeRelayedTranslations`. Each names the delivery by the sha256 of the
   bytes the translator read, and holds no clock, so a delivery sent again
   writes the same entries and gets `AlreadyRecorded`.
+- **Keeps the bytes** its translator read in the raw-delivery store, named
+  by their sha256, for 30 days, only when it is about to answer 2xx: a
+  refused delivery is kept on its retry. A copy that fails is logged as
+  `RAW DELIVERY NOT KEPT` and never refuses the delivery.
 - **Answers 2xx** only once every entry is `Written` or `AlreadyRecorded`.
   Every other answer is a refusal, so the source can send the delivery
   again.
