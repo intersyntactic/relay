@@ -353,8 +353,22 @@ one after another, so its order in the logbook is the delivery's, inside
 the half of the budget the translator leaves. One that can't all be
 written in time is a 503, and its retry finds the first entries
 `AlreadyRecorded`, which the logbook answers before its disk sync, so each
-retry gets further. A platform that batches hundreds of events into one
-delivery could still exhaust its retries first; no source does today. The store is
+retry gets further. Measured against is_logbook 0.17.4 run locally (macOS,
+APFS, one connection per write as the relay makes them, ~500-byte
+entries, 1,000 of each): a new entry takes 16.9ms on average (p50 16.3ms,
+p99 28.6ms) and an `AlreadyRecorded` 0.25ms (p99 0.47ms). With a 2.5s
+budget the writes get about 1.1s, so about 65 new entries land per try, and
+re-confirming those already in costs a quarter of a millisecond each. A
+delivery of 1,000 events therefore lands over about 16 tries: it converges,
+within a platform that retries for long enough (WhatsApp's is said to be
+up to 7 days), but slowly. Linux on the relay's host is unmeasured.
+
+**Every 200 that drops part or all of an authentic delivery is logged
+loudly**, with the sha256 that names its copy in the raw-delivery store, so
+it can be found and translated again within 30 days: `UNREADABLE <n> of
+<m> in <sha256>`, `TRANSLATOR THREW <type> in <sha256>`, `NOT ENCODABLE
+<type> in <sha256>` and `TRANSLATOR BUG: … in <sha256>`. A delivery with
+nothing to admit stays quiet. The store is
 deletable by design: it holds what strangers sent, which the logbook could
 never delete.
 

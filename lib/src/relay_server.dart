@@ -16,8 +16,9 @@ import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
         TranslatesRelayedEvents,
         TranslationNamesAnotherPlatform,
         Translations,
+        Unreadable,
         encodeRelayedTranslations;
-import 'package:is_logbook_client/is_logbook_client.dart';
+import 'package:is_logbook_client/is_logbook_client.dart' hide Unreadable;
 import 'package:is_logbook_vocabulary/is_logbook_vocabulary.dart'
     show SenderWritableKind;
 
@@ -593,17 +594,22 @@ final class RelayServer<V extends Object> {
       // null from onExit, or onError's [error, stack].
       _ => const _EndedSilent(),
     };
+    // Names the raw-store copy, for finding and translating it again.
+    final sha = event.bytesSha256.hex;
     switch (reply) {
-      case _Translated(:final entries):
+      case _Translated(:final entries, :final unreadable, :final of):
+        if (unreadable > 0) {
+          log('${check.source} relay: UNREADABLE $unreadable of $of in $sha');
+        }
         return _Entries(entries);
       case _TranslatorThrew(:final error):
-        log('${check.source} relay: translator threw $error');
+        log('${check.source} relay: TRANSLATOR THREW $error in $sha');
       case _NotEncodable(:final error):
-        log('${check.source} relay: translations not encodable $error');
+        log('${check.source} relay: NOT ENCODABLE $error in $sha');
       case _NamesAnotherPlatform(:final item):
         log(
           '${check.source} relay: TRANSLATOR BUG: item $item names another '
-          'platform, so nothing of the delivery is written',
+          'platform, so nothing of the delivery is written, in $sha',
         );
       case _RanPast():
         isolate.kill(priority: Isolate.immediate);
@@ -635,7 +641,11 @@ final class RelayServer<V extends Object> {
     final _Reply encoded;
     try {
       encoded = switch (encodeRelayedTranslations(event, translations)) {
-        EntriesToWrite(:final entries) => _Translated(entries),
+        EntriesToWrite(:final entries) => _Translated(
+          entries,
+          unreadable: translations.items.whereType<Unreadable>().length,
+          of: translations.items.length,
+        ),
         TranslationNamesAnotherPlatform(:final item) => _NamesAnotherPlatform(
           item,
         ),
@@ -893,10 +903,13 @@ sealed class _Reply {
   const _Reply();
 }
 
-/// The entries, translated and encoded: one per translated event.
+/// The entries, translated and encoded: one per translated event, from a
+/// delivery of [of] items, [unreadable] of them unreadable.
 final class _Translated extends _Reply {
-  const _Translated(this.entries);
+  const _Translated(this.entries, {required this.unreadable, required this.of});
   final List<(SenderWritableKind, Uint8List)> entries;
+  final int unreadable;
+  final int of;
 }
 
 /// The translator threw an [error] of this type.

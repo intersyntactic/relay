@@ -123,7 +123,8 @@ MessageSaid _said(String text, [int n = 1]) => MessageSaid(
 );
 
 /// A translator that translates every body as one message saying it, and:
-/// `nothing` as nothing to admit; `two` as two messages; `crash` by
+/// `nothing` as nothing to admit; `unreadable` as a message and an item it
+/// can't read; `two` as two messages; `crash` by
 /// throwing, as a parser would on hostile bytes; `elsewhere` as a message
 /// here and one in another platform's room; `flood` as an event with
 /// more values than checked_json holds, which can't be encoded; and `loop`
@@ -140,6 +141,10 @@ final class _TestTranslator implements TranslatesRelayedEvents {
     event.bytes,
   )) {
     'nothing' => Translations.one(const NothingToAdmit()),
+    'unreadable' => Translations.of([
+      Translated(_said('read')),
+      const Unreadable(),
+    ])!,
     'two' => Translations.of([
       Translated(_said('one', 1)),
       Translated(_said('two', 2)),
@@ -973,11 +978,33 @@ void main() {
       expect(raw.kept.keys, [first.relayedEventBytesSha256.hex]);
     });
 
-    test('nothing to admit writes nothing and is answered 200', () async {
+    /// Lines that say an authentic delivery was answered 200 but dropped.
+    Iterable<String> loud() => logged.where(
+      RegExp('UNREADABLE|TRANSLATOR THREW|NOT ENCODABLE|TRANSLATOR BUG')
+          .hasMatch,
+    );
+
+    test(
+      'nothing to admit writes nothing, is answered 200, and stays quiet',
+      () async {
+        await start();
+        expect((await post('nothing')).$1, 200);
+        expect(logbook.requests, isEmpty);
+        expect(raw.texts, ['nothing']);
+        expect(loud(), isEmpty);
+      },
+    );
+
+    test('an unreadable item is logged loudly with the hash that names its '
+        'raw copy', () async {
+      // sha256("unreadable"), as `printf unreadable | shasum -a 256` prints.
+      const sha =
+          'da3c01050b1f352b33853bf17e408ba64e0b14423d4f7137a20906ed2e58e679';
       await start();
-      expect((await post('nothing')).$1, 200);
-      expect(logbook.requests, isEmpty);
-      expect(raw.texts, ['nothing']);
+      expect((await post('unreadable')).$1, 200);
+      expect(logbook.requests, hasLength(1));
+      expect(raw.kept.keys, [sha]);
+      expect(loud(), ['test relay: UNREADABLE 1 of 2 in $sha']);
     });
 
     test('a throw writes nothing and is answered 200', () async {
@@ -985,7 +1012,9 @@ void main() {
       expect((await post('crash')).$1, 200);
       expect(logbook.requests, isEmpty);
       expect(raw.texts, ['crash']);
-      expect(logged, contains('test relay: translator threw RangeError'));
+      expect(loud(), [
+        'test relay: TRANSLATOR THREW RangeError in ${raw.kept.keys.single}',
+      ]);
     });
 
     test('a translation naming another platform writes nothing of the '
@@ -994,13 +1023,10 @@ void main() {
       expect((await post('elsewhere')).$1, 200);
       expect(logbook.requests, isEmpty);
       expect(raw.texts, ['elsewhere']);
-      expect(
-        logged,
-        contains(
-          'test relay: TRANSLATOR BUG: item 1 names another platform, so '
-          'nothing of the delivery is written',
-        ),
-      );
+      expect(loud(), [
+        'test relay: TRANSLATOR BUG: item 1 names another platform, so '
+            'nothing of the delivery is written, in ${raw.kept.keys.single}',
+      ]);
     });
 
     test('translations that cannot be encoded write nothing and are '
@@ -1008,10 +1034,8 @@ void main() {
       await start();
       expect((await post('flood')).$1, 200);
       expect(logbook.requests, isEmpty);
-      expect(
-        logged,
-        contains(startsWith('test relay: translations not encodable')),
-      );
+      expect(loud(), [startsWith('test relay: NOT ENCODABLE ')]);
+      expect(loud().single, endsWith(' in ${raw.kept.keys.single}'));
     });
 
     test('one that runs past its time is killed and refused 503 inside the '
