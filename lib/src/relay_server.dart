@@ -11,8 +11,10 @@ import 'dart:typed_data';
 import 'package:checked_json/checked_json.dart';
 import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
     show
+        EntriesToWrite,
         RelayedEvent,
         TranslatesRelayedEvents,
+        TranslationNamesAnotherPlatform,
         Translations,
         encodeRelayedTranslations;
 import 'package:is_logbook_client/is_logbook_client.dart';
@@ -448,9 +450,10 @@ final class RelayServer<V extends Object> {
     }
 
     final event = RelayedEvent(source: check.source, bytes: recording.bytes);
-    // Beside the translation, never in the answer's way: a copy that fails
-    // or hangs is logged, and the delivery is recorded all the same.
-    unawaited(_keepRaw(event));
+    // Beside the translation, and awaited before a 2xx within what the
+    // budget leaves, so a copy that fails or hangs is logged against the
+    // delivery that was answered; it never refuses the delivery.
+    final kept = _keepRaw(event, budget - clock.elapsed - _leastToAnswer);
     // Half of what remains, so the writes keep the other half.
     final within = (budget - clock.elapsed - _leastToAnswer) ~/ 2;
     if (within < _leastToTranslate) {
@@ -505,6 +508,7 @@ final class RelayServer<V extends Object> {
           return _refuse(req, RefusalStatus.serviceUnavailable, why, left);
       }
     }
+    await kept;
     return _send(
       req,
       200,
@@ -514,12 +518,12 @@ final class RelayServer<V extends Object> {
     );
   }
 
-  /// Keeps [event]'s bytes in [rawDeliveries] within [budget], logging
+  /// Keeps [event]'s bytes in [rawDeliveries] [within] that time, logging
   /// loudly when it can't: the copy is for checking later, and losing one
   /// must never lose the delivery.
-  Future<void> _keepRaw(RelayedEvent event) async {
+  Future<void> _keepRaw(RelayedEvent event, Duration within) async {
     try {
-      await rawDeliveries.keep(event).timeout(budget);
+      await rawDeliveries.keep(event).timeout(within);
     } on Object catch (e) {
       // Catches an Error too: a store's bug must not end the process.
       log(
@@ -575,6 +579,11 @@ final class RelayServer<V extends Object> {
         log('${check.source} relay: translator threw $error');
       case _NotEncodable(:final error):
         log('${check.source} relay: translations not encodable $error');
+      case _NamesAnotherPlatform(:final item):
+        log(
+          '${check.source} relay: TRANSLATOR BUG: item $item names another '
+          'platform, so nothing of the delivery is written',
+        );
       case _RanPast():
         isolate.kill(priority: Isolate.immediate);
         log(
@@ -602,15 +611,20 @@ final class RelayServer<V extends Object> {
       // RangeError or StateError, not an Exception.
       Isolate.exit(reply, _TranslatorThrew(e.runtimeType));
     }
-    final List<(SenderWritableKind, Uint8List)> entries;
+    final _Reply encoded;
     try {
-      entries = encodeRelayedTranslations(event, translations);
+      encoded = switch (encodeRelayedTranslations(event, translations)) {
+        EntriesToWrite(:final entries) => _Translated(entries),
+        TranslationNamesAnotherPlatform(:final item) => _NamesAnotherPlatform(
+          item,
+        ),
+      };
     } on Object catch (e) {
       // Catches an Error too: what is encoded is the translator's output,
       // built from bytes a stranger sent.
       Isolate.exit(reply, _NotEncodable(e.runtimeType));
     }
-    Isolate.exit(reply, _Translated(entries));
+    Isolate.exit(reply, encoded);
   }
 
   /// Writes [entry] as [kind] in what remains of the budget by [clock],
@@ -874,6 +888,13 @@ final class _TranslatorThrew extends _Reply {
 final class _NotEncodable extends _Reply {
   const _NotEncodable(this.error);
   final Type error;
+}
+
+/// The translation at [item] names an address or actor on another platform
+/// than the source's: the translator is wrong.
+final class _NamesAnotherPlatform extends _Reply {
+  const _NamesAnotherPlatform(this.item);
+  final int item;
 }
 
 /// The isolate ran past its time.

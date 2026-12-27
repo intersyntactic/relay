@@ -28,7 +28,8 @@ https://github.com/intersyntactic/docking_station/blob/main/doc/translators-in-r
 the delivery writes no entry and is answered 200, as one with nothing to
 admit is. A 5xx would have the source retry the same bytes, which would
 throw the same way for ever. So does a translation the vocabulary refuses
-to encode. The delivery's bytes stay in the raw-delivery store, and the
+to encode, and one naming another platform than the source's, which is
+logged as a `TRANSLATOR BUG`. The delivery's bytes stay in the raw-delivery store, and the
 relay's log says why.
 
 **So is a loop.** Each delivery is translated and encoded in an isolate of
@@ -330,12 +331,17 @@ translator ever isn't.
 
 **Outside the logbook**, the bytes the translator read, in
 `RawDeliveriesInDayFolders`: `<root>/<UTC day>/<sha256>`, for checking a
-translation by translating its bytes again. A day folder is deleted 30 days
-after its day ends, at start and on the first copy of each new day; nothing
-else under the root survives a sweep. `open` refuses a root that the group
-or others can open. A copy that fails or hangs is logged as `RAW DELIVERY
-NOT KEPT` with the hash and never refuses the delivery: the copy is for
-checking later, and losing one must not lose the message. The store is
+translation by translating its bytes again. Every relay reads the root
+from `RAW_DELIVERIES_ROOT`. A day folder is deleted 30 days after its day
+ends, at start and on the first copy of each new day, and the sweep deletes
+nothing else. Opening refuses a root that is a link or a file, is open to
+the group or others, can't be listed by the relay's user, or holds anything
+but day folders: a root set by mistake to a folder in use fails at start
+rather than being swept. A copy that fails or hangs is logged as `RAW
+DELIVERY NOT KEPT` with the hash and never refuses the delivery: the copy is
+for checking later, and losing one must not lose the message. It is awaited
+before the 2xx, within what the budget leaves, so the log line belongs to
+the delivery that was answered. The store is
 deletable by design: it holds what strangers sent, which the logbook could
 never delete.
 

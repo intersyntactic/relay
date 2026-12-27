@@ -124,7 +124,8 @@ MessageSaid _said(String text, [int n = 1]) => MessageSaid(
 
 /// A translator that translates every body as one message saying it, and:
 /// `nothing` as nothing to admit; `two` as two messages; `crash` by
-/// throwing, as a parser would on hostile bytes; `flood` as an event with
+/// throwing, as a parser would on hostile bytes; `elsewhere` as a message
+/// here and one in another platform's room; `flood` as an event with
 /// more values than checked_json holds, which can't be encoded; and `loop`
 /// by never returning.
 final class _TestTranslator implements TranslatesRelayedEvents {
@@ -135,43 +136,63 @@ final class _TestTranslator implements TranslatesRelayedEvents {
   final RelayedEventSource source;
 
   @override
-  Translations translate(RelayedEvent event) =>
-      switch (utf8.decode(event.bytes)) {
-        'nothing' => Translations.one(const NothingToAdmit()),
-        'two' => Translations.of([
-          Translated(_said('one', 1)),
-          Translated(_said('two', 2)),
-        ])!,
-        'crash' => throw RangeError('crafted input'),
-        'flood' => Translations.one(
-          Translated(
-            ActorsJoinedAddress.of(
-              addressInExternalSystem: _room,
-              containingAddress: null,
-              addressedTo: null,
-              postEndpoint: null,
-              from: null,
-              key: EventKey.parse('joined:1')!,
-              joiners: List.filled(jsonValueCountLimit + 1, _person),
-            )!,
-          ),
+  Translations translate(RelayedEvent event) => switch (utf8.decode(
+    event.bytes,
+  )) {
+    'nothing' => Translations.one(const NothingToAdmit()),
+    'two' => Translations.of([
+      Translated(_said('one', 1)),
+      Translated(_said('two', 2)),
+    ])!,
+    'crash' => throw RangeError('crafted input'),
+    'flood' => Translations.one(
+      Translated(
+        ActorsJoinedAddress.of(
+          addressInExternalSystem: _room,
+          containingAddress: null,
+          addressedTo: null,
+          postEndpoint: null,
+          from: null,
+          key: EventKey.parse('joined:1')!,
+          joiners: List.filled(jsonValueCountLimit + 1, _person),
+        )!,
+      ),
+    ),
+    'loop' => _spin(),
+    'elsewhere' => Translations.of([
+      Translated(_said('here', 1)),
+      Translated(
+        MessageSaid(
+          addressInExternalSystem: AddressInExternalSystem.parse('other:room')!,
+          containingAddress: null,
+          addressedTo: null,
+          postEndpoint: null,
+          key: EventKey.parse('message:2')!,
+          node: _said('there', 2).node,
+          conversationKind: ConversationKind.groupChat,
+          forTheAgent: WhetherForTheAgent.mentionsTheAgent,
+          byAPerson: WhetherSaidByAPerson.saidByAPerson,
         ),
-        'loop' => _spin(),
-        final text => Translations.one(Translated(_said(text))),
-      };
+      ),
+    ])!,
+    final text => Translations.one(Translated(_said(text))),
+  };
 
   static Never _spin() {
     for (var i = 0; ; i++) {}
   }
 }
 
-/// A raw-delivery store in memory, which fails every copy while [failing].
+/// A raw-delivery store in memory, which fails every copy while [failing]
+/// and never finishes one while [hanging].
 final class _KeptInMemory implements KeepsRawDeliveries {
   final kept = <String, Uint8List>{};
   var failing = false;
+  var hanging = false;
 
   @override
   Future<void> keep(RelayedEvent event) async {
+    if (hanging) return Completer<void>().future;
     if (failing) throw const FileSystemException('disk full');
     kept[event.bytesSha256.hex] = event.bytes;
   }
@@ -466,6 +487,18 @@ void main() {
       // The same bytes again: an entry holds no clock.
       expect(logbook.requests[2], logbook.requests[0]);
       expect(logbook.requests[3], logbook.requests[1]);
+    });
+
+    test('a copy that hangs is logged loudly before the 200, inside the '
+        'budget', () async {
+      raw.hanging = true;
+      final clock = Stopwatch()..start();
+      expect((await post('hello')).$1, 200);
+      expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
+      expect(
+        logged,
+        contains(startsWith('test relay: RAW DELIVERY NOT KEPT 2cf24dba')),
+      );
     });
 
     test('a copy the raw store fails is logged loudly and the delivery is '
@@ -932,6 +965,21 @@ void main() {
       expect(logbook.requests, isEmpty);
       expect(raw.texts, ['crash']);
       expect(logged, contains('test relay: translator threw RangeError'));
+    });
+
+    test('a translation naming another platform writes nothing of the '
+        'delivery, is logged as a translator bug and answered 200', () async {
+      await start();
+      expect((await post('elsewhere')).$1, 200);
+      expect(logbook.requests, isEmpty);
+      expect(raw.texts, ['elsewhere']);
+      expect(
+        logged,
+        contains(
+          'test relay: TRANSLATOR BUG: item 1 names another platform, so '
+          'nothing of the delivery is written',
+        ),
+      );
     });
 
     test('translations that cannot be encoded write nothing and are '

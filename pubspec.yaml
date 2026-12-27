@@ -29,7 +29,7 @@ dependency_overrides:
   is_relayed_event_vocabulary:
     git:
       url: https://github.com/intersyntactic/relayed_event_vocabulary.git
-      ref: d5800d164a02b5296dd8f41d1b27a85bfc09d879
+      ref: 5f9c4c56768f0bc438c100fa5c74b235945f1093
   is_node_vocabulary:
     git:
       url: https://github.com/intersyntactic/node_vocabulary.git

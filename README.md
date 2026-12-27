@@ -33,13 +33,21 @@ final class ExampleCheck implements ChecksDeliveries<ExampleSignature> {
 }
 
 final env = Platform.environment;
+// RAW_DELIVERIES_ROOT: a folder of its own, outside the logbook's folder and
+// its backups, owned by the relay's user, mode 0700. Anything else in it, a
+// link, or looser modes, and the relay refuses to start.
+final rawDeliveries =
+    switch (RawDeliveriesInDayFolders.openFromEnvironment(env)) {
+      Opened(:final store) => store,
+      RootRefused(:final reason) => () {
+        stderr.writeln('example relay: ${reason.why}');
+        exit(78); // EX_CONFIG
+      }(),
+    };
 final relay = RelayServer(
   check: ExampleCheck(...),
   translator: ExampleTranslator(), // for the same source as the check
-  // A folder outside the logbook's and its backups, mode 0700.
-  rawDeliveries: RawDeliveriesInDayFolders.open(
-    Directory(env['RAW_DELIVERIES'] ?? ''),
-  )!,
+  rawDeliveries: rawDeliveries,
   logbook: LogbookSocket.parse(env['LOGBOOK_SOCKET'] ?? '')!,
   path: RelayPath.parse('/example/events')!,
   budget: const Duration(milliseconds: 2500), // inside the source's deadline

@@ -28,25 +28,98 @@ void main() {
   tearDown(() => root.delete(recursive: true));
 
   RawDeliveriesInDayFolders open() =>
-      RawDeliveriesInDayFolders.open(root, now: () => now)!;
+      switch (RawDeliveriesInDayFolders.open(root, now: () => now)) {
+        Opened(:final store) => store,
+        RootRefused(:final reason) => fail('refused: ${reason.why}'),
+      };
+
+  RootRefusal? refusalOf(OpeningRawDeliveries opening) => switch (opening) {
+    Opened() => null,
+    RootRefused(:final reason) => reason,
+  };
 
   group('opening', () {
     test('refuses a root the group or others can open', () async {
       await _chmod('750', root);
-      expect(RawDeliveriesInDayFolders.open(root), isNull);
+      expect(
+        refusalOf(RawDeliveriesInDayFolders.open(root)),
+        RootRefusal.openToOthers,
+      );
       await _chmod('701', root);
-      expect(RawDeliveriesInDayFolders.open(root), isNull);
+      expect(
+        refusalOf(RawDeliveriesInDayFolders.open(root)),
+        RootRefusal.openToOthers,
+      );
     });
 
     test('refuses a root that does not exist', () {
       expect(
-        RawDeliveriesInDayFolders.open(Directory('${root.path}/missing')),
-        isNull,
+        refusalOf(
+          RawDeliveriesInDayFolders.open(Directory('${root.path}/missing')),
+        ),
+        RootRefusal.missing,
       );
     });
 
+    test('refuses a link to a directory, even a 0700 one', () async {
+      final link = Link('${root.path}-link');
+      await link.create(root.path);
+      addTearDown(link.delete);
+      expect(
+        refusalOf(RawDeliveriesInDayFolders.open(Directory(link.path))),
+        RootRefusal.notADirectory,
+      );
+    });
+
+    test('refuses a root holding a file that is not a day folder, and '
+        'deletes nothing', () async {
+      final stray = File('${root.path}/.bashrc');
+      await stray.writeAsString('kept');
+      await Directory('${root.path}/2026-01-01').create();
+      expect(
+        refusalOf(RawDeliveriesInDayFolders.open(root, now: () => now)),
+        RootRefusal.notTheStores,
+      );
+      expect(await stray.readAsString(), 'kept');
+      expect(await Directory('${root.path}/2026-01-01').exists(), isTrue);
+    });
+
+    test('refuses a root holding a folder that is not a day folder, and '
+        'deletes nothing', () async {
+      final stray = File('${root.path}/projects/notes');
+      await stray.create(recursive: true);
+      expect(
+        refusalOf(RawDeliveriesInDayFolders.open(root, now: () => now)),
+        RootRefusal.notTheStores,
+      );
+      expect(await stray.exists(), isTrue);
+    });
+
     test('takes a root only its owner can open', () {
-      expect(RawDeliveriesInDayFolders.open(root), isNotNull);
+      expect(refusalOf(RawDeliveriesInDayFolders.open(root)), isNull);
+    });
+
+    test('from the environment: unset, relative, then the root', () {
+      expect(
+        refusalOf(RawDeliveriesInDayFolders.openFromEnvironment({})),
+        RootRefusal.unset,
+      );
+      expect(
+        refusalOf(
+          RawDeliveriesInDayFolders.openFromEnvironment({
+            RawDeliveriesInDayFolders.rootVariable: 'raw',
+          }),
+        ),
+        RootRefusal.notAbsolute,
+      );
+      expect(
+        refusalOf(
+          RawDeliveriesInDayFolders.openFromEnvironment({
+            'RAW_DELIVERIES_ROOT': root.path,
+          }),
+        ),
+        isNull,
+      );
     });
   });
 
@@ -81,12 +154,10 @@ void main() {
         e.uri.pathSegments.lastWhere((s) => s.isNotEmpty),
     ]..sort();
 
-    test('opening deletes day folders past 30 days, and anything that is '
-        'not a day folder', () async {
+    test('opening deletes day folders past 30 days, and only those', () async {
       await day('2026-11-26');
       await day('2026-11-27');
       await day('2026-12-27');
-      await File('${root.path}/stray').writeAsString('x');
       open();
       expect(left(), ['2026-11-27', '2026-12-27']);
     });
