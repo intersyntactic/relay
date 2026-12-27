@@ -14,13 +14,13 @@ import 'package:is_relayed_event_vocabulary/is_relayed_event_vocabulary.dart'
         RelayedEvent,
         TranslatesRelayedEvents,
         Translations,
-        Unreadable,
-        encodeRelayedDelivery;
-import 'package:is_logbook_client/is_logbook_client.dart' hide Unreadable;
+        encodeRelayedTranslations;
+import 'package:is_logbook_client/is_logbook_client.dart';
 import 'package:is_logbook_vocabulary/is_logbook_vocabulary.dart'
     show SenderWritableKind;
 
 import 'checks_deliveries.dart';
+import 'raw_delivery_store.dart';
 import 'refusal_headers.dart';
 import 'write_rate_bound.dart';
 
@@ -62,11 +62,13 @@ final class RelayPath {
 /// request starts outlives it: the body read is cut off, the logbook
 /// write's timeout is what remains (and the client destroys its socket
 /// then), and the answer has what remains to go out. A 2xx is sent only
-/// after the logbook says `Written` or `AlreadyRecorded`; everything else
-/// is a refusal, so the source can send it again.
+/// after the logbook says `Written` or `AlreadyRecorded` for every entry the
+/// delivery's translations make; everything else is a refusal, so the
+/// source can send it again.
 ///
-/// It keeps no record of what it has seen. A duplicate is written like any
-/// delivery; the docking station decides each `EventKey` once.
+/// It keeps no record of what it has seen. A delivery sent again is
+/// translated and written again, and since an entry holds no clock, its
+/// entries come back `AlreadyRecorded`.
 ///
 /// It answers 200 once a delivery is recorded and a [RefusalStatus]
 /// otherwise, never another status: a sender reads
@@ -76,14 +78,18 @@ final class RelayPath {
 /// retry, to every refusal with a final status it chooses: the relay's own
 /// (404, 405, 413 at the door) as well as its check's.
 ///
-/// It runs its source's translator on every delivery it records, and the
-/// entry holds the translations beside the evidence. The translator keeps
-/// nothing between deliveries, so neither does the relay.
+/// It runs its source's translator on every authentic delivery and writes
+/// one entry for each translated event, naming the delivery by the sha256
+/// of its bytes. Those bytes go to [KeepsRawDeliveries], outside the
+/// logbook, for checking a translation later; a copy that fails is logged
+/// and never refuses the delivery. The translator keeps nothing between
+/// deliveries, so neither does the relay.
 final class RelayServer<V extends Object> {
   /// A relay that records each authentic delivery exactly as it arrived.
   RelayServer({
     required ChecksDeliveries<V> check,
     required TranslatesRelayedEvents translator,
+    required KeepsRawDeliveries rawDeliveries,
     required LogbookSocket logbook,
     required RelayPath path,
     required Duration budget,
@@ -101,6 +107,7 @@ final class RelayServer<V extends Object> {
                final Refuse refusal => _Refusing(refusal),
              },
          translator: translator,
+         rawDeliveries: rawDeliveries,
          logbook: logbook,
          path: path,
          budget: budget,
@@ -118,6 +125,7 @@ final class RelayServer<V extends Object> {
   RelayServer.projecting({
     required ChecksAndProjectsDeliveries<V> check,
     required TranslatesRelayedEvents translator,
+    required KeepsRawDeliveries rawDeliveries,
     required LogbookSocket logbook,
     required RelayPath path,
     required Duration budget,
@@ -136,6 +144,7 @@ final class RelayServer<V extends Object> {
                final Refuse refusal => _Refusing(refusal),
              },
          translator: translator,
+         rawDeliveries: rawDeliveries,
          logbook: logbook,
          path: path,
          budget: budget,
@@ -151,6 +160,7 @@ final class RelayServer<V extends Object> {
     required this.check,
     required this._decide,
     required TranslatesRelayedEvents translator,
+    required this.rawDeliveries,
     required this.logbook,
     required this.path,
     required this.budget,
@@ -275,6 +285,9 @@ final class RelayServer<V extends Object> {
 
   final DateTime Function() _now;
   int _inFlight = 0;
+
+  /// Where each authentic delivery's bytes are kept, outside the logbook.
+  final KeepsRawDeliveries rawDeliveries;
 
   /// The source's translator, for the same source as [check].
   final TranslatesRelayedEvents _translator;
@@ -435,12 +448,11 @@ final class RelayServer<V extends Object> {
       return _refuse(req, RefusalStatus.tooManyRequests, 'rate bound', left);
     }
 
-    final event = RelayedEvent(
-      source: check.source,
-      receivedAt: arrived,
-      bytes: recording.bytes,
-    );
-    // Half of what remains, so the write keeps the other half.
+    final event = RelayedEvent(source: check.source, bytes: recording.bytes);
+    // Beside the translation, never in the answer's way: a copy that fails
+    // or hangs is logged, and the delivery is recorded all the same.
+    unawaited(_keepRaw(event));
+    // Half of what remains, so the writes keep the other half.
     final within = (budget - clock.elapsed - _leastToAnswer) ~/ 2;
     if (within < _leastToTranslate) {
       rate.giveBack();
@@ -451,8 +463,8 @@ final class RelayServer<V extends Object> {
         left,
       );
     }
-    final entryOf = await _entryOf(event, within);
-    if (entryOf == null) {
+    final entries = await _entriesOf(event, within);
+    if (entries == null) {
       // Nothing was translated, so the retry may be: give the room back.
       rate.giveBack();
       return _refuse(
@@ -462,34 +474,59 @@ final class RelayServer<V extends Object> {
         left,
       );
     }
-    final (kind, entry) = entryOf;
-    final (outcome, why) = await _write(kind, entry, clock);
-    switch (outcome) {
-      case _Outcome.recorded:
-        return _send(req, 200, why, left, response: recording.response);
-      case _Outcome.absent:
-        // Certainly not in the logbook: give the room back, or an outage
-        // would leave the bound spent on the retries.
-        rate.giveBack();
-        return _refuse(req, RefusalStatus.serviceUnavailable, why, left);
-      case _Outcome.unknown:
-        // It may be in, so the room stays spent: the bound counts what
-        // could be recorded, not what was confirmed.
-        return _refuse(req, RefusalStatus.serviceUnavailable, why, left);
+    final whys = <String>[];
+    for (final (i, (kind, entry)) in entries.indexed) {
+      final (outcome, why) = await _write(kind, entry, clock);
+      switch (outcome) {
+        case _Outcome.recorded:
+          whys.add(why);
+        case _Outcome.absent when i == 0:
+          // Certainly nothing of it in the logbook: give the room back, or
+          // an outage would leave the bound spent on the retries.
+          rate.giveBack();
+          return _refuse(req, RefusalStatus.serviceUnavailable, why, left);
+        case _Outcome.absent || _Outcome.unknown:
+          // Some of it may be in, so the room stays spent: the bound counts
+          // what could be recorded, not what was confirmed. The retry's
+          // entries already written come back AlreadyRecorded.
+          return _refuse(req, RefusalStatus.serviceUnavailable, why, left);
+      }
+    }
+    return _send(
+      req,
+      200,
+      whys.isEmpty ? 'nothing to record' : whys.join(', '),
+      left,
+      response: recording.response,
+    );
+  }
+
+  /// Keeps [event]'s bytes in [rawDeliveries] within [budget], logging
+  /// loudly when it can't: the copy is for checking later, and losing one
+  /// must never lose the delivery.
+  Future<void> _keepRaw(RelayedEvent event) async {
+    try {
+      await rawDeliveries.keep(event).timeout(budget);
+    } on Object catch (e) {
+      // Catches an Error too: a store's bug must not end the process.
+      log(
+        '${check.source} relay: RAW DELIVERY NOT KEPT '
+        '${event.bytesSha256.hex}: ${e.runtimeType}',
+      );
     }
   }
 
-  /// The entry recording [event] and its translations, translated and
+  /// The entries recording [event]'s translated events, translated and
   /// encoded in an isolate of its own that is killed if it runs past
   /// [within], or null when that isolate couldn't be started. Translations
   /// that don't arrive in time, that the translator throws on, or that the
-  /// vocabulary refuses to encode are recorded as [Unreadable] instead, so
-  /// the delivery is still recorded and answered, and the source's retry of
-  /// the same bytes is decided once rather than refused for ever.
+  /// vocabulary refuses to encode make no entries, as an unreadable
+  /// delivery's don't, so the delivery is still answered, and the source's
+  /// retry of the same bytes is decided once rather than refused for ever.
   ///
   /// The isolate shares this one's heap, so a translator that runs out of
   /// memory still ends the process; only its time is bounded.
-  Future<(SenderWritableKind, Uint8List)?> _entryOf(
+  Future<List<(SenderWritableKind, Uint8List)>?> _entriesOf(
     RelayedEvent event,
     Duration within,
   ) async {
@@ -522,8 +559,8 @@ final class RelayServer<V extends Object> {
       _ => const _EndedSilent(),
     };
     switch (reply) {
-      case _Translated(:final kind, :final entry):
-        return (kind, entry);
+      case _Translated(:final entries):
+        return entries;
       case _TranslatorThrew(:final error):
         log('${check.source} relay: translator threw $error');
       case _NotEncodable(:final error):
@@ -537,10 +574,7 @@ final class RelayServer<V extends Object> {
       case _EndedSilent():
         log('${check.source} relay: translator isolate ended without a reply');
     }
-    return encodeRelayedDelivery(
-      event,
-      translations: Translations.one(const Unreadable()),
-    );
+    return const [];
   }
 
   /// Runs in the translator's isolate: [job]'s event translated and
@@ -557,16 +591,15 @@ final class RelayServer<V extends Object> {
       // RangeError or StateError, not an Exception.
       Isolate.exit(reply, _TranslatorThrew(e.runtimeType));
     }
-    final (SenderWritableKind, Uint8List) entry;
+    final List<(SenderWritableKind, Uint8List)> entries;
     try {
-      entry = encodeRelayedDelivery(event, translations: translations);
+      entries = encodeRelayedTranslations(event, translations);
     } on Object catch (e) {
       // Catches an Error too: what is encoded is the translator's output,
       // built from bytes a stranger sent.
       Isolate.exit(reply, _NotEncodable(e.runtimeType));
     }
-    final (kind, bytes) = entry;
-    Isolate.exit(reply, _Translated(kind, bytes));
+    Isolate.exit(reply, _Translated(entries));
   }
 
   /// Writes [entry] as [kind] in what remains of the budget by [clock],
@@ -793,11 +826,10 @@ sealed class _Reply {
   const _Reply();
 }
 
-/// The entry, translated and encoded.
+/// The entries, translated and encoded: one per translated event.
 final class _Translated extends _Reply {
-  const _Translated(this.kind, this.entry);
-  final SenderWritableKind kind;
-  final Uint8List entry;
+  const _Translated(this.entries);
+  final List<(SenderWritableKind, Uint8List)> entries;
 }
 
 /// The translator threw an [error] of this type.

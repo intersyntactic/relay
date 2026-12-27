@@ -2,7 +2,7 @@ name: is_relay
 description: >-
   What every Intersyntactic relay shares: take a delivery from an outside
   source, check it, record it in the logbook, and only then answer.
-version: 0.24.0
+version: 0.25.0
 repository: https://github.com/intersyntactic/relay
 
 environment:
@@ -12,7 +12,7 @@ dependencies:
   checked_json: ^0.7.5
   is_logbook_client: ^0.16.0
   is_logbook_vocabulary: ^0.11.0
-  is_relayed_event_vocabulary: ^0.12.0
+  is_relayed_event_vocabulary: ^0.13.0
 
 dev_dependencies:
   is_content_id: ^0.2.1
@@ -20,3 +20,19 @@ dev_dependencies:
   test: ^1.34.0
 
 
+
+# Until r5 publishes these: https://github.com/intersyntactic/relayed_event_vocabulary/pull/18,
+# with node_vocabulary and conversation_vocabulary at the coordinator's pins.
+dependency_overrides:
+  is_relayed_event_vocabulary:
+    git:
+      url: https://github.com/intersyntactic/relayed_event_vocabulary.git
+      ref: d5800d164a02b5296dd8f41d1b27a85bfc09d879
+  is_node_vocabulary:
+    git:
+      url: https://github.com/intersyntactic/node_vocabulary.git
+      ref: b72c08e2b372c36e44e9b1444f9ef4c65dcf799b
+  is_conversation_vocabulary:
+    git:
+      url: https://github.com/intersyntactic/conversation_vocabulary.git
+      ref: 9c58691761b27fbde94db5cc3be4644a97fea4f0
