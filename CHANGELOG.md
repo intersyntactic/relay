@@ -1,3 +1,17 @@
+## 0.25.0
+
+- **Breaking: one entry per translated event.** Requires is_relayed_event_vocabulary ^0.13.0. A delivery is written as one `<source>-event` entry per translated event, via `encodeRelayedTranslations`, each naming the delivery by the sha256 of the bytes its translator read. No entry holds the delivery's bytes or a clock, so a delivery sent again writes the same entries and gets `AlreadyRecorded`. The 2xx waits for every entry.
+- Requires is_logbook_vocabulary ^0.12.0 and is_logbook_client ^0.17.0 (were ^0.11.0 and ^0.16.0). `Kind.parse` now refuses `kinds-each-user-may-send`, a kind only the logbook writes. is_relay's own code is unchanged by it.
+- **A delivery with no translated event writes nothing and is answered 200**: nothing to admit, unreadable, a translator that throws, or translations the vocabulary refuses to encode. A retry would fail the same way.
+- **A translator that runs out of time is a 503**, with the write-rate room kept, since a loaded host may finish it on the retry. In 0.24.0 it was recorded as unreadable.
+- **Breaking: a required `rawDeliveries: KeepsRawDeliveries`.** `RawDeliveriesInDayFolders` keeps the bytes the translator read under `<root>/<UTC day>/<sha256>` and deletes day folders 30 days after their day, and nothing else. `openFromEnvironment` reads the root from `RAW_DELIVERIES_ROOT` (`rootVariable`), the one name every relay uses. Opening gives `Opened` or `RootRefused` with a `RootRefusal`: unset, not absolute, missing, a file or link rather than a directory, open to the group or others, not listable by this user, or holding anything but day folders. So a root set by mistake to a folder in use, such as a home folder, is refused at start, never swept.
+- The raw copy is made only on the 2xx path, the one the source won't resend, and awaited before the answer within what the budget leaves (at least 50ms). So only deliveries that spent rate room are kept. A copy that fails or hangs is logged as `RAW DELIVERY NOT KEPT <sha256>` and never refuses the delivery. At most `maxInFlight` timed-out copies are left running; past that, copies are skipped and logged.
+- Expired day folders are swept at open and every hour after (`sweepEvery`), off any request's path, whatever the traffic. A folder that can't be deleted is logged as `RAW DELIVERIES NOT DELETED` and the rest are still swept. `close()` stops the sweeps.
+- Every 200 that drops part or all of an authentic delivery is logged loudly with the sha256 naming its raw copy: `UNREADABLE <n> of <m>`, `TRANSLATOR THREW`, `NOT ENCODABLE`, `TRANSLATOR BUG`. Nothing to admit stays quiet.
+- A translation naming another platform than the source's (relayed_event's `TranslationNamesAnotherPlatform`) is a translator bug: nothing of the delivery is written, the relay logs `TRANSLATOR BUG`, and it answers 200, since a retry would fail the same way.
+- The write-rate bound counts each accepted delivery, not each entry. A delivery that writes nothing still spends it.
+- If the first entry is certainly not written, the rate room is given back. A later entry's failure keeps the room spent, since the delivery is partly in.
+
 ## 0.24.0
 
 - **A translator's time is bounded.** Each delivery is translated and encoded in an isolate of its own, given half of the budget left after the answer's reserve. Past that the isolate is killed and the delivery is recorded as unreadable and answered 200. Before, a translator that looped stopped the relay, and one that spent the write's time had every retry refused with a 503.

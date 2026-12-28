@@ -4,6 +4,7 @@
 library;
 
 export 'src/checks_deliveries.dart';
+export 'src/raw_delivery_store.dart';
 export 'src/constant_time_equals.dart';
 export 'src/refusal_headers.dart';
 export 'src/relay_server.dart' show LogbookSocket, RelayPath, RelayServer;

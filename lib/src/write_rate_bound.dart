@@ -3,9 +3,11 @@ library;
 
 /// A token bucket: up to [burst] writes at once, refilled at [perMinute].
 ///
-/// The logbook only grows, so a flood of authentic deliveries (exact
-/// replays, which a fresh `receivedAt` makes new entries, or new bodies under a
-/// captured token) would grow it without limit. This caps that. Its cost is
+/// The logbook only grows, so a flood of authentic deliveries (new bodies
+/// under a captured token) would grow it without limit, and each delivery,
+/// even one that writes nothing, costs a translator run and a copy in the
+/// raw-delivery store. A relay takes one token per accepted delivery, so
+/// this caps all three. Its cost is
 /// any flood bound's: while a source is flooded, its honest deliveries are
 /// refused too, and the source retries or drops them.
 final class WriteRateBound {

@@ -1,9 +1,10 @@
 # is_relay: design
 
 A relay is the public entry point for one outside source. It takes a
-delivery, checks that the source sent it, translates it, records the
-evidence and its translation in the logbook as one entry, and only then
-answers. The logbook is its only way out: nothing is handed to
+delivery, checks that the source sent it, translates it, records each
+translated event in the logbook as an entry of its own that names the
+delivery by the sha256 of its bytes, keeps those bytes for 30 days outside
+the logbook, and only then answers. The logbook is its only way out: nothing is handed to
 anything in-process, and downstream reads the logbook.
 
 is_relay holds what every relay shares. A relay package keeps only its
@@ -20,25 +21,29 @@ A translator reads bytes a stranger wrote. In the relay, a translator that
 throws, loops or eats memory on crafted input stops that one source's
 relay, which already faces that input and holds that source's one secret;
 in the docking station it would stop every source. The docking station's
-side, and why one entry rather than two, is
+side is
 https://github.com/intersyntactic/docking_station/blob/main/doc/translators-in-relays-station.md.
 
-**A throw is recorded, not refused.** It is caught, `Error` included, and
-the delivery is recorded as `unreadable`. A 5xx would have the source retry the same bytes, which
-would never be recorded.
+**A throw is answered, not refused.** It is caught, `Error` included, and
+the delivery writes no entry and is answered 200, as one with nothing to
+admit is. A 5xx would have the source retry the same bytes, which would
+throw the same way for ever. So does a translation the vocabulary refuses
+to encode, and one naming another platform than the source's, which is
+logged as a `TRANSLATOR BUG`. The delivery's bytes stay in the raw-delivery store, and the
+relay's log says why.
 
 **So is a loop.** Each delivery is translated and encoded in an isolate of
 its own, given half of the budget that remains after the answer's reserve,
-so the write keeps the other half. Past that, the isolate is killed and the
-delivery is recorded as `unreadable`. Without the limit, a translator that
-looped would stop the relay, and one that was slow but finished could
-spend the write's time, so the relay would answer 503 and the source
-would retry the same bytes for ever. With less than 50ms left for the
+so the writes keep the other half. Past that, the isolate is killed and the
+relay answers 503, keeping the write-rate room spent. Unlike a throw, a
+timeout need not repeat: a translator that ran out of time on a loaded host
+may finish on the retry, and a 200 would leave a real message only in the
+raw-delivery store. A delivery that runs out every time is bounded by the
+platform's retry limit and the write-rate bound. Without the limit, a
+translator that looped would stop the relay. With less than 50ms left for the
 translator, which a slow body can leave, the relay answers 503 instead,
 so the retry gets a whole budget; a budget too short to ever leave 50ms
-(`RelayServer.leastBudget`, 350ms) is refused at construction. The cost: a translator that is only
-slow under load can have an honest delivery recorded as `unreadable`.
-Running in its own isolate also means a slow translation holds up no
+(`RelayServer.leastBudget`, 350ms) is refused at construction. Running in its own isolate also means a slow translation holds up no
 other request. A translator must be sendable to an isolate (no ports,
 sockets or native resources); `serve` checks this before the first
 request.
@@ -120,13 +125,17 @@ latest, and the in-flight cap bounds all unfinished work.
    source's **write-rate bound**, or answer 429. This comes after the check
    so that only authentic deliveries spend the bound. At the door, an
    unauthenticated sender could use it up and shut out the source.
-4. **Translate** it, and **write** the one entry
-   through is_logbook_client's `LogbookWriter.write`, as `<source>-event`
-   via `encodeRelayedDelivery`.
-5. **Answer.** `Written` or `AlreadyRecorded` → 2xx, with the check's
-   response body if it gave one. Anything else, or the budget running out →
-   5xx. `Refuse` → its status, never 2xx. Those are the only answers: **no
-   2xx without a write.**
+4. **Translate** it, and **write** one entry per translated event, in the
+   delivery's order, through is_logbook_client's `LogbookWriter.write`, as
+   `<source>-event` via `encodeRelayedTranslations`.
+5. **Keep** the bytes the translator read in the raw-delivery store, only
+   when the answer will be 2xx: a refused delivery is kept on its retry.
+6. **Answer.** `Written` or `AlreadyRecorded` for every entry → 2xx, with
+   the check's response body if it gave one; a delivery with no translated
+   event has nothing to write and is answered 2xx too. Any write failing,
+   the translator running out of time, or the budget running out → 5xx.
+   `Refuse` → its status, never 2xx. Those are the only answers: **no 2xx
+   before every entry is written.**
 
 is_relay owns every step and the order. The source supplies the check, the
 translator and the settings in "What a source must supply".
@@ -191,12 +200,10 @@ most of a delivery is fields no translator reads, and keeping them would
 only grow the logbook and its backups. Record raw when the raw bytes are
 worth keeping as they arrived and hold nothing that must not be stored.
 
-The entry's shape (a head line holding `receivedAt` and the translations,
-then the evidence) is the same for both kinds, so the docking station reads
-them the same way. Only the source's translator reads the evidence, and for
-a source that starts projecting, it must read
-both the raw entries already in the logbook and the projections after them.
-A projection must:
+The entries are the same for both kinds: a translated event and the sha256
+of the bytes the translator read. Those bytes, the raw body or the
+projection, are what the raw-delivery store keeps, so a projecting relay's
+store never holds what its projection drops. A projection must:
 
 - **keep what tells two deliveries apart**: the identity the translator
   builds its `EventKey` from. Two different deliveries that projected to the
@@ -301,20 +308,69 @@ for its source.
    this one. Received text goes through `ReceivedText`, so a lone
    surrogate or noncharacter becomes U+FFFD rather than refusing the
    message. Say what it does with bytes it can't read: return
-   `Unreadable`, or throw, which the relay records as `Unreadable` too.
+   `Unreadable`, or throw. Either writes nothing and is answered 2xx.
+10. **A folder for the raw-delivery store**, outside the logbook's folder
+    and its backups, owned by the relay's OS user with mode 0700.
 
 ## Storage
 
-The entry is is_relayed_event_vocabulary's: a head line
-`{"headFormat", "receivedAt", "translations"}`, then the evidence bytes
-unparsed. With `receivedAt`, every write is a new entry, so a resend is a second entry with the same `EventKey`, which the
-docking station decides once.
+**In the logbook**, one is_relayed_event_vocabulary entry per translated
+event: `{"event", "relayedEventBytesSha256", "translationFormat"}`. It holds
+no clock and no bytes a stranger sent beyond what the translator made of
+them. The relay writes `previous` as `-`, so each entry starts its own chain
+and its id is a function of the event and the hash alone.
 
-Recording the bytes alone, with no `receivedAt`, would make an exact resend
-`AlreadyRecorded` and save the entry. That is an **optional storage
-optimisation**, not protection. It only holds while every relay writes
-`previous` as `-` (each event starts its own chain). Correctness must not
-rest on it.
+So a delivery written again writes the same entries, and the logbook
+answers each `AlreadyRecorded`. A delivery cut off after some of its
+entries is whole after its retry: the entries already in come back
+`AlreadyRecorded`, and the rest are written. This holds because every
+translator is a function of the bytes and its fixed configuration;
+relayed_event's `compareEventIdentities` is how a translator's tests show
+it. The docking station deciding each `EventKey` once stays the guard if a
+translator ever isn't.
+
+**Outside the logbook**, the bytes the translator read, in
+`RawDeliveriesInDayFolders`: `<root>/<UTC day>/<sha256>`, for checking a
+translation by translating its bytes again. Every relay reads the root
+from `RAW_DELIVERIES_ROOT`. A day folder is deleted 30 days after its day
+ends, by a sweep at start and every hour after, whatever the traffic, off
+any request's path; the sweep deletes nothing else, and a folder it can't
+delete is logged as `RAW DELIVERIES NOT DELETED`. Opening refuses a root that is a link or a file, is open to
+the group or others, can't be listed by the relay's user, or holds anything
+but day folders: a root set by mistake to a folder in use fails at start
+rather than being swept. A copy that fails or hangs is logged as `RAW
+DELIVERY NOT KEPT` with the hash and never refuses the delivery: the copy is
+for checking later, and losing one must not lose the message. It is made
+only on the 2xx path, the one the source won't resend, and awaited before
+the answer within what the budget leaves (at least 50ms), so the log line
+belongs to the delivery that was answered, and only deliveries that spent
+write-rate room are kept. A timed-out copy can't be cancelled, so at most
+the in-flight cap's worth are left running; past that, copies are skipped
+and logged.
+
+**A known limit: a delivery of very many events.** Its entries are written
+one after another, so its order in the logbook is the delivery's, inside
+the half of the budget the translator leaves. One that can't all be
+written in time is a 503, and its retry finds the first entries
+`AlreadyRecorded`, which the logbook answers before its disk sync, so each
+retry gets further. Measured against is_logbook 0.17.4 run locally (macOS,
+APFS, one connection per write as the relay makes them, ~500-byte
+entries, 1,000 of each): a new entry takes 16.9ms on average (p50 16.3ms,
+p99 28.6ms) and an `AlreadyRecorded` 0.25ms (p99 0.47ms). With a 2.5s
+budget the writes get about 1.1s, so about 65 new entries land per try, and
+re-confirming those already in costs a quarter of a millisecond each. A
+delivery of 1,000 events therefore lands over about 16 tries: it converges,
+within a platform that retries for long enough (WhatsApp's is said to be
+up to 7 days), but slowly. Linux on the relay's host is unmeasured.
+
+**Every 200 that drops part or all of an authentic delivery is logged
+loudly**, with the sha256 that names its copy in the raw-delivery store, so
+it can be found and translated again within 30 days: `UNREADABLE <n> of
+<m> in <sha256>`, `TRANSLATOR THREW <type> in <sha256>`, `NOT ENCODABLE
+<type> in <sha256>` and `TRANSLATOR BUG: … in <sha256>`. A delivery with
+nothing to admit stays quiet. The store is
+deletable by design: it holds what strangers sent, which the logbook could
+never delete.
 
 ## Named tradeoffs
 
@@ -351,22 +407,25 @@ sites on the box take large uploads, so it stays unset. A relay's own
 `budget` and `maxBodyBytes` are the only bound on a body, and a relay must
 set them.
 
-**Replays and floods each write a permanent entry** (owner: is_relay).
-With `receivedAt` in every head, each exact replay is a new entry, and a captured
-sender-only token can write distinct ones. The logbook only grows. A coarse
-per-source write-rate bound, checked after the check, caps both. Its cost is
+**Floods write permanent entries; exact replays don't** (owner: is_relay).
+An exact replay writes the entries already there, `AlreadyRecorded`, so it
+adds nothing. A captured sender-only token can still write distinct ones,
+and the logbook only grows. A coarse per-source write-rate bound, checked
+after the check, caps both. It counts each accepted delivery, not each
+write, so deliveries that translate to nothing spend it too: each still
+costs a translator run and a copy in the raw-delivery store, whose size is
+then bounded by the rate, the body cap and 30 days. Its cost is
 the cost of any flood bound: while one source is flooded, its honest
 deliveries are refused too, and they are left to that source's retries or
 sweep. Don't "fix" that by raising the bound until it means nothing.
-Bytes-only bodies would make exact replays free, but they stay an
-optimisation (see "Storage").
 
 ## The HTTP front
 
 `RelayServer`: listens on loopback (default 127.0.0.1, port from config)
 behind the TLS proxy, one path, POST only. It takes a `ChecksDeliveries` (or,
 through `RelayServer.projecting`, a `ChecksAndProjectsDeliveries`), the
-logbook's write socket (a `LogbookSocket`), a clock, the budget, the body cap,
+logbook's write socket (a `LogbookSocket`), the raw-delivery store (a
+`KeepsRawDeliveries`), a clock, the budget, the body cap,
 the cap on requests in flight (each held until its budget ends), the
 per-source write-rate bound, and a log. It logs one line per request: the
 status and the reason, never the content.
