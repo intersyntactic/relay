@@ -1031,7 +1031,9 @@ void main() {
 
     test('translations that cannot be encoded write nothing and are '
         'answered 200', () async {
-      await start();
+      // Encoding a million values is slow on a loaded machine, and the
+      // deadline is not what this tests.
+      await start(budget: const Duration(seconds: 25));
       expect((await post('flood')).$1, 200);
       expect(logbook.requests, isEmpty);
       expect(loud(), [startsWith('test relay: NOT ENCODABLE ')]);

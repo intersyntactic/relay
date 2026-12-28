@@ -27,7 +27,7 @@ dependency_overrides:
   is_relayed_event_vocabulary:
     git:
       url: https://github.com/intersyntactic/relayed_event_vocabulary
-      ref: 36983a8614f28134a9e94ba2bc232ad0545db19e
+      ref: 04775db4001445737b2b297b741aa076c48b19ff
   is_node_vocabulary:
     git:
       url: https://github.com/intersyntactic/node_vocabulary
@@ -35,7 +35,7 @@ dependency_overrides:
   is_conversation_vocabulary:
     git:
       url: https://github.com/intersyntactic/conversation_vocabulary
-      ref: 676b0eebcfb3aca7e2e8a425c4ad3984e8cef214
+      ref: dd22a7b37496f3237d3dc3f4af6f549b879b6915
   is_model_vocabulary:
     git:
       url: https://github.com/intersyntactic/model_vocabulary
@@ -50,3 +50,11 @@ dependency_overrides:
       url: https://github.com/intersyntactic/logbook
       ref: 5408727041b4b9a5e6e89f51523b187ca5e2db48
       path: packages/client
+  is_web_request_vocabulary:
+    git:
+      url: https://github.com/intersyntactic/web_request_vocabulary
+      ref: 232e08efa1276997bfe05282976e850b859af57e
+  is_outcome_vocabulary:
+    git:
+      url: https://github.com/intersyntactic/outcome_vocabulary
+      ref: a82e572bfc2dc8f35704537974bb84537f9860c7

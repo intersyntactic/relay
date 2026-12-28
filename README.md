@@ -107,8 +107,8 @@ await RelayServer.projecting(check: ExampleProjectingCheck(...), ...).serve(serv
 
 **A source whose deliveries include card presses must project.** An approval
 card carries a secret, and a press sends it back, so the raw body would sit
-in the raw-delivery store for 30 days. Hash the secret in the check and
-project the hash.
+in the raw-delivery store for 30 days, while the card may still be open.
+Compute the secret's sha256 in the check and project that in its place.
 
 The relay encodes the projection as JSON. Those bytes are what the
 translator reads and the raw-delivery store keeps, in place of the body. A
